@@ -1,0 +1,6 @@
+{
+  "name": "IARE AI Campus Assistant",
+  "description": "Institution-wide AI-powered campus information assistant with RAG, crawler monitoring, retrieval debugger, and knowledge base management for Institute of Aeronautical Engineering (IARE), Hyderabad.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
