@@ -55,28 +55,41 @@ export const App: React.FC = () => {
 
   const [crawlLogs, setCrawlLogs] = useState<CrawlLog[]>([]);
   
+  const [analyticsTimeframe, setAnalyticsTimeframe] = useState<'30d' | '14d' | '7d'>('30d');
+
   const [analytics, setAnalytics] = useState<AnalyticsData>({
-    totalQueries30d: 1424,
-    queriesTrendPercent: 18.4,
-    avgResponseTimeSec: 0.45,
-    resolutionRatePercent: 94.2,
-    activeUsers: 840,
+    days: 30,
+    totalQueries30d: 0,
+    totalQueriesInRange: 0,
+    totalQueriesAllTime: 0,
+    queriesTrendPercent: 0,
+    hasPriorPeriodData: false,
+    avgResponseTimeSec: 0,
+    p95ResponseTimeSec: 0,
+    resolutionRatePercent: 0,
+    activeUsers: 0,
+    activeSessions: 0,
+    peakDailyQueries: 0,
+    peakDailyDate: '',
+    avgDailyQueries: 0,
     topicPopularity: [],
-    userSatisfaction: { positive: 75, neutral: 15, negative: 10 },
+    userSatisfaction: { positive: 0, neutral: 0, negative: 0, positiveCount: 0, neutralCount: 0, negativeCount: 0, totalFeedback: 0 },
     responsePerformance: [],
+    dailyTrends: [],
+    dailyTrends30d: [],
     unansweredQuestions: [],
     activityLogs: []
   });
 
   const [stats, setStats] = useState({
-    totalDocuments: 10,
-    indexedPages: 485,
-    totalChunks: 5380,
-    totalQuestions: 1424,
-    resolutionRate: 94.2,
-    activeUsers: 840,
-    totalDepartments: 11,
-    totalFaculty: 45
+    totalDocuments: 0,
+    indexedPages: 0,
+    totalChunks: 0,
+    totalQuestions: 0,
+    resolutionRate: 0,
+    activeUsers: 0,
+    totalDepartments: 0,
+    totalFaculty: 0
   });
 
   const [isChatLoading, setIsChatLoading] = useState(false);
@@ -92,12 +105,33 @@ export const App: React.FC = () => {
     return () => clearInterval(interval);
   }, []);
 
+  const timeframeToDays = (tf: '30d' | '14d' | '7d'): 7 | 14 | 30 =>
+    tf === '7d' ? 7 : tf === '14d' ? 14 : 30;
+
+  const fetchAnalyticsAndStats = async (tf: '30d' | '14d' | '7d' = analyticsTimeframe) => {
+    try {
+      const days = timeframeToDays(tf);
+      const [statsRes, analRes] = await Promise.all([
+        fetch('/api/admin/stats'),
+        fetch(`/api/admin/analytics?days=${days}`)
+      ]);
+      if (statsRes.ok) setStats(await statsRes.json());
+      if (analRes.ok) setAnalytics(await analRes.json());
+    } catch (err) {
+      console.warn('Analytics/stats refresh failed:', err);
+    }
+  };
+
+  const handleTimeframeChange = async (tf: '30d' | '14d' | '7d') => {
+    setAnalyticsTimeframe(tf);
+    await fetchAnalyticsAndStats(tf);
+  };
+
   const fetchAllData = async () => {
     setIsGlobalLoading(true);
     try {
-      // 1. Stats
-      const statsRes = await fetch('/api/admin/stats');
-      if (statsRes.ok) setStats(await statsRes.json());
+      // 1. Stats & Analytics
+      await fetchAnalyticsAndStats(analyticsTimeframe);
 
       // 2. Documents
       const docsRes = await fetch('/api/admin/documents');
@@ -109,11 +143,7 @@ export const App: React.FC = () => {
       // 3. Crawler Status & Logs
       await fetchCrawlerStatus();
 
-      // 4. Analytics
-      const analRes = await fetch('/api/admin/analytics');
-      if (analRes.ok) setAnalytics(await analRes.json());
-
-      // 5. Directory
+      // 4. Directory
       const dirRes = await fetch('/api/directory');
       if (dirRes.ok) {
         const dirData = await dirRes.json();
@@ -315,10 +345,10 @@ export const App: React.FC = () => {
           });
         }
 
-        // Refresh stats
-        const statsRes = await fetch('/api/admin/stats');
-        if (statsRes.ok) setStats(await statsRes.json());
+        // Refresh stats and analytics
+        await fetchAnalyticsAndStats(analyticsTimeframe);
       } else {
+        await fetchAnalyticsAndStats(analyticsTimeframe);
         throw new Error('Failed to generate answer');
       }
     } catch (err: any) {
@@ -329,6 +359,7 @@ export const App: React.FC = () => {
         timestamp: new Date().toISOString()
       };
       setMessages((prev) => [...prev, errorMsg]);
+      await fetchAnalyticsAndStats(analyticsTimeframe);
     } finally {
       setIsChatLoading(false);
     }
@@ -342,11 +373,10 @@ export const App: React.FC = () => {
       await fetch('/api/chat/feedback', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ messageId, feedback })
+        body: JSON.stringify({ messageId, feedback, sessionId: activeSessionId })
       });
-      // Refresh analytics
-      const analRes = await fetch('/api/admin/analytics');
-      if (analRes.ok) setAnalytics(await analRes.json());
+      // Refresh analytics and stats
+      await fetchAnalyticsAndStats(analyticsTimeframe);
     } catch (err) {
       console.warn('Feedback sync failed:', err);
     }
@@ -506,10 +536,18 @@ export const App: React.FC = () => {
       <Sidebar
         currentTab={currentTab}
         adminSubTab={adminSubTab}
-        onSelectTab={setCurrentTab}
+        onSelectTab={(tab) => {
+          setCurrentTab(tab);
+          if (tab === 'admin') {
+            fetchAnalyticsAndStats(analyticsTimeframe);
+          }
+        }}
         onSelectAdminSubTab={(sub) => {
           setCurrentTab('admin');
           setAdminSubTab(sub);
+          if (sub === 'analytics' || sub === 'overview') {
+            fetchAnalyticsAndStats(analyticsTimeframe);
+          }
         }}
         onNewChat={handleNewChat}
         sessions={sessions}
@@ -592,6 +630,8 @@ export const App: React.FC = () => {
               {adminSubTab === 'analytics' && (
                 <AnalyticsView
                   analytics={analytics}
+                  timeframe={analyticsTimeframe}
+                  onTimeframeChange={handleTimeframeChange}
                   onAddFaqToKb={handleAddFaqToKb}
                 />
               )}

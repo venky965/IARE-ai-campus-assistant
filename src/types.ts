@@ -204,21 +204,58 @@ export interface DailyEngagementTrend {
   fullDate: string;
   queries: number;
   activeUsers: number;
+  activeSessions?: number;
   avgLatencyMs?: number;
+  successCount?: number;
+  failureCount?: number;
 }
 
 export interface AnalyticsData {
+  days?: 7 | 14 | 30;
   totalQueries30d: number;
+  totalQueriesInRange?: number;
+  totalQueriesAllTime?: number;
+  totalQueries7d?: number;
+  totalQueries14d?: number;
   queriesTrendPercent: number;
+  hasPriorPeriodData?: boolean;
   avgResponseTimeSec: number;
+  avgLatencyMs?: number;
+  p95ResponseTimeSec?: number;
+  p95LatencyMs?: number;
   resolutionRatePercent: number;
+  successRatePercent?: number;
+  successfulQueries?: number;
+  failedQueries?: number;
   activeUsers: number;
+  activeSessions?: number;
+  peakDailyQueries?: number;
+  peakDailyDate?: string;
+  avgDailyQueries?: number;
   topicPopularity: { topic: string; shortName: string; count: number; volume: 'high' | 'medium' }[];
-  userSatisfaction: { positive: number; neutral: number; negative: number };
-  responsePerformance: { timestamp: string; latencyMs: number }[];
+  userSatisfaction: {
+    positive: number;
+    neutral: number;
+    negative: number;
+    positiveCount?: number;
+    neutralCount?: number;
+    negativeCount?: number;
+    totalFeedback?: number;
+  };
+  responsePerformance: { timestamp: string; latencyMs: number; query?: string; success?: boolean }[];
+  dailyTrends?: DailyEngagementTrend[];
   dailyTrends30d?: DailyEngagementTrend[];
   unansweredQuestions: { id: string; query: string; timeAgo: string; count: number }[];
-  activityLogs: { id: string; query: string; timeAgo: string; department: string }[];
+  activityLogs: {
+    id: string;
+    query: string;
+    timeAgo: string;
+    department: string;
+    latencyMs?: number;
+    success?: boolean;
+    answered?: boolean;
+    sessionId?: string;
+  }[];
 }
 
 export interface RetrievalDebugResult {

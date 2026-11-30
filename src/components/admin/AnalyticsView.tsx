@@ -34,11 +34,15 @@ import { AnalyticsData, DailyEngagementTrend } from '../../types';
 
 interface AnalyticsViewProps {
   analytics: AnalyticsData;
+  timeframe: '30d' | '14d' | '7d';
+  onTimeframeChange: (tf: '30d' | '14d' | '7d') => void;
   onAddFaqToKb: (query: string, answer: string, category: string) => Promise<boolean>;
 }
 
 export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
   analytics,
+  timeframe,
+  onTimeframeChange,
   onAddFaqToKb
 }) => {
   const [selectedUnanswered, setSelectedUnanswered] = useState<{ id: string; query: string } | null>(null);
@@ -46,52 +50,49 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
   const [faqCategory, setFaqCategory] = useState('Curriculum');
   const [isSubmitting, setIsSubmitting] = useState(false);
 
-  // Line chart interactive states
-  const [timeframe, setTimeframe] = useState<'30d' | '14d' | '7d'>('30d');
+  // Line chart interactive metric toggle
   const [activeMetric, setActiveMetric] = useState<'all' | 'queries' | 'users'>('all');
 
-  // Filter trends based on selected timeframe
+  const timeframeDays = timeframe === '7d' ? 7 : timeframe === '14d' ? 14 : 30;
+
+  // Use real backend trend data directly (never generate or randomize)
   const trendData = useMemo(() => {
-    let base: DailyEngagementTrend[] = [];
+    if (analytics.dailyTrends && analytics.dailyTrends.length > 0) {
+      return analytics.dailyTrends;
+    }
     if (analytics.dailyTrends30d && analytics.dailyTrends30d.length > 0) {
-      base = analytics.dailyTrends30d;
-    } else {
-      // Robust client fallback if data is still synchronizing
-      const now = new Date();
-      for (let i = 29; i >= 0; i--) {
-        const d = new Date(now.getTime() - i * 24 * 60 * 60 * 1000);
-        base.push({
-          date: d.toLocaleDateString('en-US', { month: 'short', day: 'numeric' }),
-          fullDate: d.toISOString().split('T')[0],
-          queries: Math.round(45 + Math.sin(i) * 20),
-          activeUsers: Math.round(30 + Math.sin(i) * 14)
-        });
-      }
+      if (timeframe === '7d') return analytics.dailyTrends30d.slice(-7);
+      if (timeframe === '14d') return analytics.dailyTrends30d.slice(-14);
+      return analytics.dailyTrends30d;
     }
+    return [];
+  }, [analytics.dailyTrends, analytics.dailyTrends30d, timeframe]);
 
-    if (timeframe === '7d') return base.slice(-7);
-    if (timeframe === '14d') return base.slice(-14);
-    return base;
-  }, [analytics.dailyTrends30d, timeframe]);
-
-  // Aggregate statistics for the selected timeframe
+  // Aggregate statistics computed strictly from real records
   const stats = useMemo(() => {
-    if (!trendData.length) {
-      return { totalQueries: 0, totalUsers: 0, peakQueries: 0, peakDate: '', avgQueries: 0 };
+    const totalQueries = analytics.totalQueriesInRange ?? trendData.reduce((acc, curr) => acc + curr.queries, 0);
+    const activeSessions = analytics.activeSessions ?? analytics.activeUsers ?? 0;
+
+    let peakQueries = analytics.peakDailyQueries ?? 0;
+    let peakDate = analytics.peakDailyDate ?? '';
+    if (peakQueries === 0 && trendData.length > 0) {
+      trendData.forEach(item => {
+        if (item.queries > peakQueries) {
+          peakQueries = item.queries;
+          peakDate = item.date;
+        }
+      });
     }
-    const totalQueries = trendData.reduce((acc, curr) => acc + curr.queries, 0);
-    const totalUsers = trendData.reduce((acc, curr) => acc + curr.activeUsers, 0);
-    let peakQueries = 0;
-    let peakDate = '';
-    trendData.forEach(item => {
-      if (item.queries > peakQueries) {
-        peakQueries = item.queries;
-        peakDate = item.date;
-      }
-    });
-    const avgQueries = Math.round(totalQueries / trendData.length);
-    return { totalQueries, totalUsers, peakQueries, peakDate, avgQueries };
-  }, [trendData]);
+
+    const avgQueries = analytics.avgDailyQueries !== undefined
+      ? analytics.avgDailyQueries
+      : (trendData.length > 0 ? Number((totalQueries / trendData.length).toFixed(1)) : 0);
+
+    return { totalQueries, activeSessions, peakQueries, peakDate, avgQueries };
+  }, [analytics, trendData]);
+
+  const totalFeedback = analytics.userSatisfaction.totalFeedback ?? 0;
+  const displayQueryCount = analytics.totalQueriesInRange ?? analytics.totalQueries30d ?? 0;
 
   const handleAddFaq = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -165,17 +166,34 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
       {/* Top 3 Metric Cards */}
       <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
         <div className="p-5 bg-white rounded-2xl border border-slate-200 shadow-xs space-y-1">
-          <p className="text-xs font-semibold text-slate-400 uppercase">30-Day Query Volume</p>
+          <p className="text-xs font-semibold text-slate-400 uppercase">{timeframeDays}-Day Query Volume</p>
           <div className="flex items-baseline gap-2">
             <h3 className="text-3xl font-extrabold text-slate-900 font-['Plus_Jakarta_Sans']">
-              {analytics.totalQueries30d.toLocaleString()}
+              {displayQueryCount.toLocaleString()}
             </h3>
-            <span className="text-xs font-bold text-emerald-600 flex items-center gap-0.5 bg-emerald-50 px-2 py-0.5 rounded-md">
-              <TrendingUp className="w-3.5 h-3.5" />
-              +{analytics.queriesTrendPercent}%
-            </span>
+            {analytics.hasPriorPeriodData ? (
+              <span
+                className={`text-xs font-bold flex items-center gap-0.5 px-2 py-0.5 rounded-md ${
+                  analytics.queriesTrendPercent >= 0
+                    ? 'text-emerald-600 bg-emerald-50'
+                    : 'text-red-600 bg-red-50'
+                }`}
+              >
+                <TrendingUp className="w-3.5 h-3.5" />
+                {analytics.queriesTrendPercent >= 0 ? '+' : ''}
+                {analytics.queriesTrendPercent}%
+              </span>
+            ) : (
+              <span className="text-xs font-medium text-slate-500 bg-slate-100 px-2 py-0.5 rounded-md">
+                {displayQueryCount > 0 ? 'Current window' : '0%'}
+              </span>
+            )}
           </div>
-          <p className="text-xs text-slate-500">Total institutional questions answered</p>
+          <p className="text-xs text-slate-500">
+            {displayQueryCount > 0
+              ? `${analytics.successfulQueries ?? displayQueryCount} succeeded • ${analytics.failedQueries ?? 0} failed/unverified`
+              : 'No queries recorded in this period'}
+          </p>
         </div>
 
         <div className="p-5 bg-white rounded-2xl border border-slate-200 shadow-xs space-y-1">
@@ -184,9 +202,15 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
             <h3 className="text-3xl font-extrabold text-blue-600 font-['Plus_Jakarta_Sans']">
               {analytics.avgResponseTimeSec}s
             </h3>
-            <span className="text-xs font-medium text-slate-500">P95: 0.58s</span>
+            <span className="text-xs font-medium text-slate-500">
+              P95: {analytics.p95ResponseTimeSec ?? 0}s
+            </span>
           </div>
-          <p className="text-xs text-slate-500">Hybrid vector retrieval + Gemini synthesis</p>
+          <p className="text-xs text-slate-500">
+            {displayQueryCount > 0
+              ? `Mean across ${displayQueryCount} queries (${analytics.avgLatencyMs ?? Math.round(analytics.avgResponseTimeSec * 1000)}ms)`
+              : 'No data available'}
+          </p>
         </div>
 
         <div className="p-5 bg-white rounded-2xl border border-slate-200 shadow-xs space-y-1">
@@ -195,15 +219,25 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
             <h3 className="text-3xl font-extrabold text-emerald-600 font-['Plus_Jakarta_Sans']">
               {analytics.userSatisfaction.positive}%
             </h3>
-            <span className="text-xs font-semibold text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded-md">
-              Positive Feedback
+            <span
+              className={`text-xs font-semibold px-2 py-0.5 rounded-md ${
+                totalFeedback > 0
+                  ? 'text-emerald-700 bg-emerald-50'
+                  : 'text-slate-500 bg-slate-100'
+              }`}
+            >
+              {totalFeedback > 0 ? `${totalFeedback} Review${totalFeedback === 1 ? '' : 's'}` : 'No feedback yet'}
             </span>
           </div>
-          <p className="text-xs text-slate-500">Based on student thumbs up/down reviews</p>
+          <p className="text-xs text-slate-500">
+            {totalFeedback > 0
+              ? `${analytics.userSatisfaction.positiveCount ?? 0} positive • ${analytics.userSatisfaction.negativeCount ?? 0} negative reviews`
+              : 'Based on student thumbs up/down reviews'}
+          </p>
         </div>
       </div>
 
-      {/* 30-Day User Engagement & Query Frequency Line Chart */}
+      {/* Multi-Day User Engagement & Query Frequency Line Chart */}
       <div id="engagement-trend-card" className="bg-white rounded-2xl border border-slate-200 p-6 shadow-xs space-y-6">
         <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 border-b border-slate-100 pb-5">
           <div>
@@ -216,7 +250,7 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
                   User Engagement & Query Frequency Trends
                 </h3>
                 <p className="text-xs text-slate-500">
-                  Daily tracking of chatbot inquiries and active student engagement over the last 30 days
+                  Daily tracking of chatbot inquiries and active sessions over the last {timeframeDays} days
                 </p>
               </div>
             </div>
@@ -257,7 +291,7 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
                     : 'text-slate-600 hover:text-slate-900'
                 }`}
               >
-                Active Students
+                Active Sessions
               </button>
             </div>
 
@@ -265,7 +299,7 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
             <div id="timeframe-filter-group" className="inline-flex rounded-lg bg-slate-100 p-1 text-xs">
               <button
                 id="filter-time-30d"
-                onClick={() => setTimeframe('30d')}
+                onClick={() => onTimeframeChange('30d')}
                 className={`px-2.5 py-1 rounded-md font-semibold transition-all cursor-pointer ${
                   timeframe === '30d'
                     ? 'bg-white text-slate-900 shadow-xs'
@@ -276,7 +310,7 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
               </button>
               <button
                 id="filter-time-14d"
-                onClick={() => setTimeframe('14d')}
+                onClick={() => onTimeframeChange('14d')}
                 className={`px-2.5 py-1 rounded-md font-semibold transition-all cursor-pointer ${
                   timeframe === '14d'
                     ? 'bg-white text-slate-900 shadow-xs'
@@ -287,7 +321,7 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
               </button>
               <button
                 id="filter-time-7d"
-                onClick={() => setTimeframe('7d')}
+                onClick={() => onTimeframeChange('7d')}
                 className={`px-2.5 py-1 rounded-md font-semibold transition-all cursor-pointer ${
                   timeframe === '7d'
                     ? 'bg-white text-slate-900 shadow-xs'
@@ -315,13 +349,13 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
 
           <div className="p-3 bg-emerald-50/50 rounded-xl border border-emerald-100 space-y-0.5">
             <div className="flex items-center justify-between text-emerald-600">
-              <span className="text-[11px] font-semibold uppercase tracking-wider">Student Reach</span>
+              <span className="text-[11px] font-semibold uppercase tracking-wider">Active Sessions</span>
               <Users className="w-3.5 h-3.5" />
             </div>
             <p className="text-xl font-extrabold text-emerald-900 font-mono">
-              {stats.totalUsers.toLocaleString()}
+              {stats.activeSessions.toLocaleString()}
             </p>
-            <p className="text-[10px] text-emerald-700/80">Active campus sessions</p>
+            <p className="text-[10px] text-emerald-700/80">Distinct chat sessions</p>
           </div>
 
           <div className="p-3 bg-purple-50/50 rounded-xl border border-purple-100 space-y-0.5">
@@ -331,7 +365,9 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
             </div>
             <div className="flex items-baseline gap-1.5">
               <p className="text-xl font-extrabold text-purple-900 font-mono">{stats.peakQueries}</p>
-              <span className="text-[10px] text-purple-700 font-medium">on {stats.peakDate}</span>
+              <span className="text-[10px] text-purple-700 font-medium">
+                {stats.peakQueries > 0 && stats.peakDate ? `on ${stats.peakDate}` : 'No data available'}
+              </span>
             </div>
             <p className="text-[10px] text-purple-700/80">Highest single-day spike</p>
           </div>
@@ -342,7 +378,7 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
               <Zap className="w-3.5 h-3.5" />
             </div>
             <p className="text-xl font-extrabold text-amber-900 font-mono">
-              ~{stats.avgQueries}
+              {stats.avgQueries}
             </p>
             <p className="text-[10px] text-amber-700/80">Inquiries per calendar day</p>
           </div>
@@ -350,91 +386,102 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
 
         {/* Recharts Responsive Line Chart */}
         <div id="trend-line-chart-container" className="w-full h-80 min-h-[320px]">
-          <ResponsiveContainer width="100%" height="100%">
-            <ComposedChart data={trendData} margin={{ top: 10, right: 12, left: -14, bottom: 0 }}>
-              <defs>
-                <linearGradient id="queriesGlow" x1="0" y1="0" x2="0" y2="1">
-                  <stop offset="5%" stopColor="#2563EB" stopOpacity={0.18} />
-                  <stop offset="95%" stopColor="#2563EB" stopOpacity={0} />
-                </linearGradient>
-                <linearGradient id="usersGlow" x1="0" y1="0" x2="0" y2="1">
-                  <stop offset="5%" stopColor="#059669" stopOpacity={0.16} />
-                  <stop offset="95%" stopColor="#059669" stopOpacity={0} />
-                </linearGradient>
-              </defs>
+          {trendData.length === 0 || stats.totalQueries === 0 ? (
+            <div className="h-full w-full flex flex-col items-center justify-center rounded-xl border border-dashed border-slate-200 bg-slate-50/60 text-center p-6 space-y-2">
+              <BarChart3 className="w-8 h-8 text-slate-300" />
+              <p className="text-sm font-semibold text-slate-600">No data available</p>
+              <p className="text-xs text-slate-400 max-w-sm">
+                No chatbot queries have been recorded during the last {timeframeDays} days. Submit a question in the chat view to track real daily trends.
+              </p>
+            </div>
+          ) : (
+            <ResponsiveContainer width="100%" height="100%">
+              <ComposedChart data={trendData} margin={{ top: 10, right: 12, left: -14, bottom: 0 }}>
+                <defs>
+                  <linearGradient id="queriesGlow" x1="0" y1="0" x2="0" y2="1">
+                    <stop offset="5%" stopColor="#2563EB" stopOpacity={0.18} />
+                    <stop offset="95%" stopColor="#2563EB" stopOpacity={0} />
+                  </linearGradient>
+                  <linearGradient id="usersGlow" x1="0" y1="0" x2="0" y2="1">
+                    <stop offset="5%" stopColor="#059669" stopOpacity={0.16} />
+                    <stop offset="95%" stopColor="#059669" stopOpacity={0} />
+                  </linearGradient>
+                </defs>
 
-              <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#F1F5F9" />
+                <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#F1F5F9" />
 
-              <XAxis 
-                dataKey="date" 
-                tickLine={false} 
-                axisLine={{ stroke: '#E2E8F0' }} 
-                tick={{ fill: '#64748B', fontSize: 11 }}
-                dy={6}
-              />
-              <YAxis 
-                tickLine={false} 
-                axisLine={{ stroke: '#E2E8F0' }} 
-                tick={{ fill: '#64748B', fontSize: 11 }}
-                dx={-4}
-              />
-
-              <Tooltip content={<CustomChartTooltip />} />
-
-              <Legend 
-                verticalAlign="top" 
-                align="right" 
-                height={32}
-                iconType="circle"
-                wrapperStyle={{ paddingBottom: '8px', fontSize: '12px' }}
-              />
-
-              {(activeMetric === 'all' || activeMetric === 'queries') && (
-                <Area 
-                  type="monotone" 
-                  dataKey="queries" 
-                  stroke="none" 
-                  fill="url(#queriesGlow)" 
-                  legendType="none"
+                <XAxis 
+                  dataKey="date" 
+                  tickLine={false} 
+                  axisLine={{ stroke: '#E2E8F0' }} 
+                  tick={{ fill: '#64748B', fontSize: 11 }}
+                  dy={6}
                 />
-              )}
-
-              {(activeMetric === 'all' || activeMetric === 'users') && (
-                <Area 
-                  type="monotone" 
-                  dataKey="activeUsers" 
-                  stroke="none" 
-                  fill="url(#usersGlow)" 
-                  legendType="none"
+                <YAxis 
+                  allowDecimals={false}
+                  tickLine={false} 
+                  axisLine={{ stroke: '#E2E8F0' }} 
+                  tick={{ fill: '#64748B', fontSize: 11 }}
+                  dx={-4}
                 />
-              )}
 
-              {(activeMetric === 'all' || activeMetric === 'queries') && (
-                <Line
-                  type="monotone"
-                  dataKey="queries"
-                  name="Query Frequency"
-                  stroke="#2563EB"
-                  strokeWidth={2.5}
-                  dot={{ r: 3, fill: '#2563EB', strokeWidth: 1.5, stroke: '#FFFFFF' }}
-                  activeDot={{ r: 6, fill: '#1D4ED8', stroke: '#FFFFFF', strokeWidth: 2 }}
-                />
-              )}
+                <Tooltip content={<CustomChartTooltip />} />
 
-              {(activeMetric === 'all' || activeMetric === 'users') && (
-                <Line
-                  type="monotone"
-                  dataKey="activeUsers"
-                  name="Active Students"
-                  stroke="#059669"
-                  strokeWidth={2.5}
-                  strokeDasharray="4 4"
-                  dot={{ r: 3, fill: '#059669', strokeWidth: 1.5, stroke: '#FFFFFF' }}
-                  activeDot={{ r: 6, fill: '#047857', stroke: '#FFFFFF', strokeWidth: 2 }}
+                <Legend 
+                  verticalAlign="top" 
+                  align="right" 
+                  height={32}
+                  iconType="circle"
+                  wrapperStyle={{ paddingBottom: '8px', fontSize: '12px' }}
                 />
-              )}
-            </ComposedChart>
-          </ResponsiveContainer>
+
+                {(activeMetric === 'all' || activeMetric === 'queries') && (
+                  <Area 
+                    type="monotone" 
+                    dataKey="queries" 
+                    stroke="none" 
+                    fill="url(#queriesGlow)" 
+                    legendType="none"
+                  />
+                )}
+
+                {(activeMetric === 'all' || activeMetric === 'users') && (
+                  <Area 
+                    type="monotone" 
+                    dataKey="activeUsers" 
+                    stroke="none" 
+                    fill="url(#usersGlow)" 
+                    legendType="none"
+                  />
+                )}
+
+                {(activeMetric === 'all' || activeMetric === 'queries') && (
+                  <Line
+                    type="monotone"
+                    dataKey="queries"
+                    name="Query Frequency"
+                    stroke="#2563EB"
+                    strokeWidth={2.5}
+                    dot={{ r: 3, fill: '#2563EB', strokeWidth: 1.5, stroke: '#FFFFFF' }}
+                    activeDot={{ r: 6, fill: '#1D4ED8', stroke: '#FFFFFF', strokeWidth: 2 }}
+                  />
+                )}
+
+                {(activeMetric === 'all' || activeMetric === 'users') && (
+                  <Line
+                    type="monotone"
+                    dataKey="activeUsers"
+                    name="Active Sessions"
+                    stroke="#059669"
+                    strokeWidth={2.5}
+                    strokeDasharray="4 4"
+                    dot={{ r: 3, fill: '#059669', strokeWidth: 1.5, stroke: '#FFFFFF' }}
+                    activeDot={{ r: 6, fill: '#047857', stroke: '#FFFFFF', strokeWidth: 2 }}
+                  />
+                )}
+              </ComposedChart>
+            </ResponsiveContainer>
+          )}
         </div>
 
         {/* Contextual Institutional Insight Footer */}
@@ -455,40 +502,48 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
               <h3 className="text-base font-bold text-slate-900 font-['Plus_Jakarta_Sans']">
                 Inquiry Topic Distribution
               </h3>
-              <p className="text-xs text-slate-500">Top areas of campus inquiries over the last 30 days</p>
+              <p className="text-xs text-slate-500">Top areas of campus inquiries over the last {timeframeDays} days</p>
             </div>
             <span className="text-xs text-slate-400 font-medium">Ranked by volume</span>
           </div>
 
           <div className="space-y-3 pt-2">
-            {analytics.topicPopularity.map((topic, idx) => {
-              const maxVal = 350;
-              const percent = Math.min(100, Math.round((topic.count / maxVal) * 100));
-              return (
-                <div key={idx} className="space-y-1 text-xs">
-                  <div className="flex items-center justify-between">
-                    <span className="font-semibold text-slate-800">{topic.topic}</span>
-                    <span className="font-mono text-slate-600">{topic.count} questions</span>
+            {analytics.topicPopularity && analytics.topicPopularity.length > 0 ? (
+              analytics.topicPopularity.map((topic, idx) => {
+                const maxVal = Math.max(...analytics.topicPopularity.map(t => t.count), 1);
+                const percent = Math.min(100, Math.round((topic.count / maxVal) * 100));
+                return (
+                  <div key={idx} className="space-y-1 text-xs">
+                    <div className="flex items-center justify-between">
+                      <span className="font-semibold text-slate-800">{topic.topic}</span>
+                      <span className="font-mono text-slate-600">
+                        {topic.count} {topic.count === 1 ? 'question' : 'questions'}
+                      </span>
+                    </div>
+                    <div className="w-full h-2.5 bg-slate-100 rounded-full overflow-hidden">
+                      <div
+                        className={`h-full rounded-full ${
+                          idx === 0
+                            ? 'bg-blue-600'
+                            : idx === 1
+                            ? 'bg-indigo-500'
+                            : idx === 2
+                            ? 'bg-emerald-500'
+                            : idx === 3
+                            ? 'bg-purple-500'
+                            : 'bg-amber-500'
+                        }`}
+                        style={{ width: `${percent}%` }}
+                      ></div>
+                    </div>
                   </div>
-                  <div className="w-full h-2.5 bg-slate-100 rounded-full overflow-hidden">
-                    <div
-                      className={`h-full rounded-full ${
-                        idx === 0
-                          ? 'bg-blue-600'
-                          : idx === 1
-                          ? 'bg-indigo-500'
-                          : idx === 2
-                          ? 'bg-emerald-500'
-                          : idx === 3
-                          ? 'bg-purple-500'
-                          : 'bg-amber-500'
-                      }`}
-                      style={{ width: `${percent}%` }}
-                    ></div>
-                  </div>
-                </div>
-              );
-            })}
+                );
+              })
+            ) : (
+              <div className="py-8 text-center text-xs text-slate-400">
+                No data available
+              </div>
+            )}
           </div>
         </div>
 
@@ -498,14 +553,18 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
             <h3 className="text-base font-bold text-slate-900 font-['Plus_Jakarta_Sans']">
               Feedback Breakdown
             </h3>
-            <p className="text-xs text-slate-500">Student evaluation ratings</p>
+            <p className="text-xs text-slate-500">
+              {totalFeedback > 0
+                ? `${totalFeedback} student evaluation${totalFeedback === 1 ? '' : 's'} in last ${timeframeDays}d`
+                : 'No feedback data available yet'}
+            </p>
           </div>
 
           <div className="space-y-3">
             <div className="flex items-center justify-between p-3 rounded-xl bg-emerald-50 border border-emerald-100">
               <div className="flex items-center gap-2 text-xs font-bold text-emerald-800">
                 <Smile className="w-4 h-4 text-emerald-600" />
-                <span>Helpful / Accurate</span>
+                <span>Helpful / Accurate ({analytics.userSatisfaction.positiveCount ?? 0})</span>
               </div>
               <span className="text-sm font-extrabold text-emerald-700 font-mono">
                 {analytics.userSatisfaction.positive}%
@@ -515,7 +574,7 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
             <div className="flex items-center justify-between p-3 rounded-xl bg-slate-50 border border-slate-200">
               <div className="flex items-center gap-2 text-xs font-bold text-slate-700">
                 <Meh className="w-4 h-4 text-slate-500" />
-                <span>Neutral / Verified</span>
+                <span>Neutral ({analytics.userSatisfaction.neutralCount ?? 0})</span>
               </div>
               <span className="text-sm font-extrabold text-slate-700 font-mono">
                 {analytics.userSatisfaction.neutral}%
@@ -525,7 +584,7 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
             <div className="flex items-center justify-between p-3 rounded-xl bg-red-50 border border-red-100">
               <div className="flex items-center gap-2 text-xs font-bold text-red-800">
                 <Frown className="w-4 h-4 text-red-600" />
-                <span>Needs Clarification</span>
+                <span>Needs Clarification ({analytics.userSatisfaction.negativeCount ?? 0})</span>
               </div>
               <span className="text-sm font-extrabold text-red-700 font-mono">
                 {analytics.userSatisfaction.negative}%
@@ -547,31 +606,37 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
               <HelpCircle className="w-4 h-4 text-amber-600" />
               Unresolved Campus Inquiries Backlog
             </h3>
-            <p className="text-xs text-slate-500">Student questions with low vector coverage. Add verified answers directly to knowledge base.</p>
+            <p className="text-xs text-slate-500">Student questions with low vector coverage or failures. Add verified answers directly to knowledge base.</p>
           </div>
         </div>
 
         <div className="divide-y divide-slate-100">
-          {analytics.unansweredQuestions.map((q) => (
-            <div key={q.id} className="py-3.5 flex items-center justify-between gap-4 text-xs">
-              <div className="space-y-0.5">
-                <p className="font-semibold text-slate-800 text-sm">{q.query}</p>
-                <div className="flex items-center gap-2 text-[11px] text-slate-400">
-                  <span>Asked {q.count} times</span>
-                  <span>•</span>
-                  <span>{q.timeAgo}</span>
+          {analytics.unansweredQuestions && analytics.unansweredQuestions.length > 0 ? (
+            analytics.unansweredQuestions.map((q) => (
+              <div key={q.id} className="py-3.5 flex items-center justify-between gap-4 text-xs">
+                <div className="space-y-0.5">
+                  <p className="font-semibold text-slate-800 text-sm">{q.query}</p>
+                  <div className="flex items-center gap-2 text-[11px] text-slate-400">
+                    <span>Asked {q.count} {q.count === 1 ? 'time' : 'times'}</span>
+                    <span>•</span>
+                    <span>{q.timeAgo}</span>
+                  </div>
                 </div>
-              </div>
 
-              <button
-                onClick={() => setSelectedUnanswered(q)}
-                className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-blue-50 hover:bg-blue-100 text-blue-700 font-semibold text-xs transition-colors cursor-pointer shrink-0"
-              >
-                <Plus className="w-3.5 h-3.5" />
-                <span>+ Add to KB</span>
-              </button>
+                <button
+                  onClick={() => setSelectedUnanswered(q)}
+                  className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-blue-50 hover:bg-blue-100 text-blue-700 font-semibold text-xs transition-colors cursor-pointer shrink-0"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>+ Add to KB</span>
+                </button>
+              </div>
+            ))
+          ) : (
+            <div className="py-8 text-center text-xs text-slate-400">
+              No data available — all tracked inquiries have been answered or resolved.
             </div>
-          ))}
+          )}
         </div>
       </div>
 

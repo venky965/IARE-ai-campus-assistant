@@ -27,6 +27,7 @@ import {
   X
 } from 'lucide-react';
 import Markdown from 'react-markdown';
+import remarkGfm from 'remark-gfm';
 import { ChatMessage, SourceCitation } from '../types';
 
 interface ChatViewProps {
@@ -411,60 +412,207 @@ export const ChatView: React.FC<ChatViewProps> = ({
                     </div>
                   )}
 
-                  <div className={`max-w-[85%] md:max-w-[78%] ${isUser ? 'order-1' : 'order-2'}`}>
+                  <div className={`min-w-0 max-w-[85%] md:max-w-[78%] ${isUser ? 'order-1' : 'order-2'}`}>
                     {/* Message Bubble */}
                     <div
-                      className={`p-4 md:p-5 rounded-2xl shadow-xs leading-relaxed ${
+                      className={`p-4 md:p-5 rounded-2xl shadow-xs leading-relaxed overflow-hidden break-words ${
                         isUser
                           ? 'bg-[#002d5c] text-white rounded-br-xs font-medium'
                           : 'bg-white text-slate-800 border border-slate-200/90 rounded-tl-xs'
                       }`}
                     >
                       {isUser ? (
-                        <p className="text-sm whitespace-pre-wrap">{msg.text}</p>
+                        <p className="text-sm whitespace-pre-wrap break-words">{msg.text}</p>
                       ) : (
-                        <div className="prose prose-sm max-w-none text-slate-800 space-y-2">
-                          <Markdown
-                            components={{
-                              h3: ({ node, ...props }) => (
-                                <h3 className="text-base font-bold text-[#0b1c30] mt-3 mb-2 font-['Plus_Jakarta_Sans'] border-b border-slate-100 pb-1" {...props} />
-                              ),
-                              h4: ({ node, ...props }) => (
-                                <h4 className="text-sm font-semibold text-[#003366] mt-2 mb-1 font-['Plus_Jakarta_Sans']" {...props} />
-                              ),
-                              p: ({ node, ...props }) => (
-                                <p className="text-sm text-slate-700 my-1 leading-relaxed" {...props} />
-                              ),
-                              ul: ({ node, ...props }) => (
-                                <ul className="list-disc pl-5 my-2 space-y-1 text-sm text-slate-700" {...props} />
-                              ),
-                              ol: ({ node, ...props }) => (
-                                <ol className="list-decimal pl-5 my-2 space-y-1 text-sm text-slate-700" {...props} />
-                              ),
-                              li: ({ node, ...props }) => (
-                                <li className="my-0.5" {...props} />
-                              ),
-                              strong: ({ node, ...props }) => (
-                                <strong className="font-semibold text-slate-900" {...props} />
-                              ),
-                              a: ({ node, ...props }) => (
-                                <a className="text-blue-600 hover:text-blue-800 underline font-medium" target="_blank" rel="noreferrer" {...props} />
-                              ),
-                              table: ({ node, ...props }) => (
-                                <div className="overflow-x-auto my-3">
-                                  <table className="min-w-full divide-y divide-slate-200 border border-slate-200 rounded-lg text-xs" {...props} />
-                                </div>
-                              ),
-                              th: ({ node, ...props }) => (
-                                <th className="bg-slate-50 px-3 py-2 text-left font-semibold text-slate-700" {...props} />
-                              ),
-                              td: ({ node, ...props }) => (
-                                <td className="px-3 py-2 border-t border-slate-100 text-slate-600" {...props} />
-                              )
-                            }}
-                          >
-                            {msg.text}
-                          </Markdown>
+                        <div className="prose prose-sm max-w-none text-slate-800 space-y-2 break-words [overflow-wrap:anywhere]">
+                          {(() => {
+                            const cleanMarkdownForDisplay = (raw: string): string => {
+                              if (!raw) return '';
+                              let text = raw.replace(/\r\n/g, '\n');
+
+                              // Fix ==**bold**== nesting to **==bold==**
+                              text = text.replace(/==\*\*([^*\n]+?)\*\*==/g, '**==$1==**');
+
+                              // Ensure space after heading hashes (#Heading -> # Heading)
+                              text = text.replace(/^(#{1,4})([^\s#])/gm, '$1 $2');
+
+                              // Ensure blank line before Markdown table blocks so GFM parses every table
+                              text = text.replace(/([^\n])\n(\|[^\n]+\|\s*\n\|\s*:?-{2,})/g, '$1\n\n$2');
+
+                              // Ensure blank line after Markdown table blocks
+                              text = text.replace(/(\|[^\n]+\|)\n([^\n|])/g, '$1\n\n$2');
+
+                              return text.trim();
+                            };
+
+                            const renderHighlightedAndLinkedNode = (node: React.ReactNode, keyPrefix = 'hl'): React.ReactNode => {
+                              if (typeof node === 'string') {
+                                // Split on ==highlighted text== or bare https:// URLs
+                                const parts = node.split(/(==[^=\n]+==|https?:\/\/[^\s)<>\]"]+)/g);
+                                return parts.map((part, idx) => {
+                                  if (!part) return null;
+                                  if (part.startsWith('==') && part.endsWith('==') && part.length > 4) {
+                                    return (
+                                      <mark
+                                        key={`${keyPrefix}-${idx}`}
+                                        className="bg-amber-100/90 text-[#0b1c30] font-semibold px-1.5 py-0.5 rounded border border-amber-300/70"
+                                      >
+                                        {part.slice(2, -2)}
+                                      </mark>
+                                    );
+                                  }
+                                  if (/^https?:\/\/[^\s]+$/.test(part)) {
+                                    // Strip trailing punctuation if accidentally captured
+                                    const cleanUrl = part.replace(/[.,;:!?]+$/, '');
+                                    const trailing = part.slice(cleanUrl.length);
+                                    const shortLabel = cleanUrl.includes('/sites/default/files/')
+                                      ? decodeURIComponent(cleanUrl.split('/').pop() || 'Open Document').replace(/[_-]+/g, ' ')
+                                      : cleanUrl.replace(/^https?:\/\/(www\.)?/, '');
+                                    return (
+                                      <React.Fragment key={`${keyPrefix}-${idx}`}>
+                                        <a
+                                          href={cleanUrl}
+                                          target="_blank"
+                                          rel="noopener noreferrer"
+                                          className="inline-flex items-center gap-1 text-blue-700 hover:text-blue-900 underline decoration-blue-400 underline-offset-2 font-semibold break-words"
+                                        >
+                                          <span className="break-words">{shortLabel}</span>
+                                          <ExternalLink className="w-3 h-3 shrink-0 inline" />
+                                        </a>
+                                        {trailing}
+                                      </React.Fragment>
+                                    );
+                                  }
+                                  // Remove any stray unmatched == markers so raw symbols never render
+                                  return part.includes('==') ? part.replace(/==/g, '') : part;
+                                });
+                              }
+                              if (Array.isArray(node)) {
+                                return node.map((child, idx) =>
+                                  renderHighlightedAndLinkedNode(child, `${keyPrefix}-${idx}`)
+                                );
+                              }
+                              return node;
+                            };
+
+                            return (
+                              <Markdown
+                                remarkPlugins={[remarkGfm]}
+                                components={{
+                                  h1: ({ node, children, ...props }) => (
+                                    <h1 className="text-lg font-extrabold text-[#0b1c30] mt-3 mb-2.5 font-['Plus_Jakarta_Sans'] border-b border-slate-200 pb-1.5" {...props}>
+                                      {renderHighlightedAndLinkedNode(children, 'h1')}
+                                    </h1>
+                                  ),
+                                  h2: ({ node, children, ...props }) => (
+                                    <h2 className="text-base md:text-[17px] font-bold text-[#0b1c30] mt-4 mb-2 font-['Plus_Jakarta_Sans'] border-b border-slate-200/80 pb-1.5" {...props}>
+                                      {renderHighlightedAndLinkedNode(children, 'h2')}
+                                    </h2>
+                                  ),
+                                  h3: ({ node, children, ...props }) => (
+                                    <h3 className="text-[15px] font-bold text-[#0b1c30] mt-3.5 mb-1.5 font-['Plus_Jakarta_Sans'] border-b border-slate-100 pb-1" {...props}>
+                                      {renderHighlightedAndLinkedNode(children, 'h3')}
+                                    </h3>
+                                  ),
+                                  h4: ({ node, children, ...props }) => (
+                                    <h4 className="text-sm font-bold text-[#003366] mt-2.5 mb-1 font-['Plus_Jakarta_Sans']" {...props}>
+                                      {renderHighlightedAndLinkedNode(children, 'h4')}
+                                    </h4>
+                                  ),
+                                  p: ({ node, children, ...props }) => (
+                                    <p className="text-sm text-slate-700 my-1.5 leading-relaxed break-words" {...props}>
+                                      {renderHighlightedAndLinkedNode(children, 'p')}
+                                    </p>
+                                  ),
+                                  ul: ({ node, ...props }) => (
+                                    <ul className="list-disc pl-5 my-2 space-y-1.5 text-sm text-slate-700 marker:text-blue-600" {...props} />
+                                  ),
+                                  ol: ({ node, ...props }) => (
+                                    <ol className="list-decimal pl-5 my-2 space-y-1.5 text-sm text-slate-700 marker:font-semibold marker:text-blue-700" {...props} />
+                                  ),
+                                  li: ({ node, children, ...props }) => (
+                                    <li className="my-0.5 leading-relaxed break-words" {...props}>
+                                      {renderHighlightedAndLinkedNode(children, 'li')}
+                                    </li>
+                                  ),
+                                  strong: ({ node, children, ...props }) => (
+                                    <strong className="font-bold text-[#0b1c30]" {...props}>
+                                      {renderHighlightedAndLinkedNode(children, 'strong')}
+                                    </strong>
+                                  ),
+                                  em: ({ node, children, ...props }) => (
+                                    <em className="italic text-slate-600" {...props}>
+                                      {renderHighlightedAndLinkedNode(children, 'em')}
+                                    </em>
+                                  ),
+                                  code: ({ node, className, children, ...props }) => {
+                                    const isBlock = Boolean(className);
+                                    if (isBlock) {
+                                      return (
+                                        <code className="font-mono text-xs text-slate-100" {...props}>
+                                          {children}
+                                        </code>
+                                      );
+                                    }
+                                    return (
+                                      <code className="bg-slate-100 text-[#003366] px-1.5 py-0.5 rounded font-mono text-xs font-semibold border border-slate-200/80" {...props}>
+                                        {children}
+                                      </code>
+                                    );
+                                  },
+                                  pre: ({ node, ...props }) => (
+                                    <pre className="bg-slate-900 text-slate-100 p-3.5 rounded-xl overflow-x-auto text-xs my-2.5 shadow-xs" {...props} />
+                                  ),
+                                  blockquote: ({ node, children, ...props }) => (
+                                    <blockquote className="border-l-4 border-blue-500 bg-blue-50/50 px-3.5 py-2 rounded-r-lg my-2.5 text-sm text-slate-700" {...props}>
+                                      {renderHighlightedAndLinkedNode(children, 'bq')}
+                                    </blockquote>
+                                  ),
+                                  hr: ({ node, ...props }) => (
+                                    <hr className="my-3 border-slate-200" {...props} />
+                                  ),
+                                  a: ({ node, href, children, ...props }) => (
+                                    <a
+                                      href={href}
+                                      target="_blank"
+                                      rel="noopener noreferrer"
+                                      className="inline-flex items-center gap-1 text-blue-700 hover:text-blue-900 underline decoration-blue-400/80 underline-offset-2 font-semibold break-words"
+                                      {...props}
+                                    >
+                                      <span>{children}</span>
+                                      <ExternalLink className="w-3 h-3 shrink-0 inline opacity-85" />
+                                    </a>
+                                  ),
+                                  table: ({ node, ...props }) => (
+                                    <div className="overflow-x-auto my-3 rounded-xl border border-slate-200 shadow-2xs">
+                                      <table className="min-w-full divide-y divide-slate-200 text-xs border-collapse" {...props} />
+                                    </div>
+                                  ),
+                                  thead: ({ node, ...props }) => (
+                                    <thead className="bg-slate-100/90 text-slate-800 border-b border-slate-200" {...props} />
+                                  ),
+                                  tbody: ({ node, ...props }) => (
+                                    <tbody className="divide-y divide-slate-100 bg-white" {...props} />
+                                  ),
+                                  tr: ({ node, ...props }) => (
+                                    <tr className="even:bg-slate-50/60 hover:bg-blue-50/40 transition-colors" {...props} />
+                                  ),
+                                  th: ({ node, children, ...props }) => (
+                                    <th className="px-3 py-2.5 text-left font-bold text-[#0b1c30] whitespace-nowrap" {...props}>
+                                      {renderHighlightedAndLinkedNode(children, 'th')}
+                                    </th>
+                                  ),
+                                  td: ({ node, children, ...props }) => (
+                                    <td className="px-3 py-2 text-slate-700 align-top leading-relaxed" {...props}>
+                                      {renderHighlightedAndLinkedNode(children, 'td')}
+                                    </td>
+                                  )
+                                }}
+                              >
+                                {cleanMarkdownForDisplay(msg.text)}
+                              </Markdown>
+                            );
+                          })()}
                         </div>
                       )}
                     </div>

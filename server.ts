@@ -35,6 +35,12 @@ async function startServer() {
 
   // 2. Chat Query with Prompt Enhancer Middleware & RAG Pipeline
   app.post('/api/chat', promptEnhancerMiddleware, async (req: EnhancedChatRequest, res: Response) => {
+    const requestStart = Date.now();
+    const rawMessage = typeof req.body?.message === 'string' ? req.body.message : '';
+    let resolvedSessionId: string | undefined = typeof req.body?.sessionId === 'string' && req.body.sessionId.trim()
+      ? req.body.sessionId.trim()
+      : undefined;
+
     try {
       const { message, history, sessionId } = req.body;
       if (!message || typeof message !== 'string') {
@@ -42,14 +48,14 @@ async function startServer() {
         return;
       }
 
-      // Record User Message
+      // Record User Message and resolve actual active sessionId
       const userMsg: ChatMessage = {
         id: `msg-user-${Date.now()}`,
         sender: 'user',
         text: message,
         timestamp: new Date().toISOString()
       };
-      store.addChatMessage(userMsg, sessionId);
+      resolvedSessionId = store.addChatMessage(userMsg, sessionId) || resolvedSessionId;
 
       // Execute Hybrid RAG with detected organizational context from Prompt Enhancer
       const ragResult = await ragPipeline.generateAnswer(
@@ -72,13 +78,28 @@ async function startServer() {
           promptEnhancement: ragResult.promptEnhancement || req.promptEnhancement
         }
       };
-      store.addChatMessage(assistantMsg, sessionId);
+      resolvedSessionId = store.addChatMessage(assistantMsg, resolvedSessionId) || resolvedSessionId;
 
-      // Fetch updated session if sessionId was provided
-      let currentSession = null;
-      if (sessionId) {
-        currentSession = store.getSession(sessionId);
-      }
+      const isUnverifiedFallback = /could not verify this specific college information/i.test(ragResult.answer || '');
+      const primaryDept = ragResult.debugInfo?.detectedEntities?.find((e: any) => e.type === 'Department')?.name;
+      const classification = ragResult.debugInfo?.questionClassification;
+      const topicInfo = store.classifyAnalyticsTopic(message, primaryDept, classification);
+
+      store.recordQuery({
+        query: message,
+        latencyMs: ragResult.latencyMs ?? (Date.now() - requestStart),
+        chunksCount: ragResult.debugInfo?.chunksRetrieved ?? 0,
+        sessionId: resolvedSessionId,
+        messageId: assistantMsg.id,
+        success: true,
+        answered: !isUnverifiedFallback,
+        department: primaryDept || (classification === 'identity_and_purpose' ? 'General' : undefined),
+        topic: topicInfo.topic,
+        intent: ragResult.debugInfo?.detectedIntent
+      });
+
+      // Fetch updated session if sessionId was resolved
+      const currentSession = resolvedSessionId ? store.getSession(resolvedSessionId) : null;
 
       res.json({
         userMessage: userMsg,
@@ -88,6 +109,17 @@ async function startServer() {
       });
     } catch (err: any) {
       console.error('Chat endpoint error:', err);
+      if (rawMessage.trim()) {
+        store.recordQuery({
+          query: rawMessage,
+          latencyMs: Date.now() - requestStart,
+          chunksCount: 0,
+          sessionId: resolvedSessionId,
+          success: false,
+          answered: false,
+          error: err?.message || 'Chat processing error'
+        });
+      }
       res.status(500).json({ error: 'Failed to process question', details: err.message });
     }
   });
@@ -164,12 +196,12 @@ async function startServer() {
   });
 
   app.post('/api/chat/feedback', (req: Request, res: Response) => {
-    const { messageId, feedback } = req.body;
-    if (!messageId || !feedback) {
-      res.status(400).json({ error: 'messageId and feedback are required' });
+    const { messageId, feedback, sessionId } = req.body;
+    if (!messageId || (feedback !== 'positive' && feedback !== 'negative')) {
+      res.status(400).json({ error: 'messageId and valid feedback (positive | negative) are required' });
       return;
     }
-    store.recordFeedback(messageId, feedback);
+    store.recordFeedback(messageId, feedback, typeof sessionId === 'string' ? sessionId : undefined);
     res.json({ success: true });
   });
 
@@ -178,15 +210,15 @@ async function startServer() {
     const docs = store.getDocuments();
     const chunks = store.getChunks();
     const crawler = store.getCrawlerStatus();
-    const analytics = store.getAnalytics();
+    const analytics = store.getAnalytics(30);
 
     res.json({
       totalDocuments: docs.length,
       indexedPages: crawler.pagesProcessed,
       totalChunks: chunks.length,
-      totalQuestions: analytics.totalQueries30d,
+      totalQuestions: analytics.totalQueriesAllTime ?? analytics.totalQueries30d,
       resolutionRate: analytics.resolutionRatePercent,
-      activeUsers: analytics.activeUsers,
+      activeUsers: analytics.activeSessions ?? analytics.activeUsers,
       totalDepartments: store.getDepartments().length,
       totalFaculty: store.getFaculty().length
     });
@@ -367,7 +399,9 @@ async function startServer() {
 
   // 8. Analytics API
   app.get('/api/admin/analytics', (req: Request, res: Response) => {
-    res.json(store.getAnalytics());
+    const rawDays = Number(req.query.days);
+    const days = rawDays === 7 || rawDays === 14 || rawDays === 30 ? rawDays : 30;
+    res.json(store.getAnalytics(days));
   });
 
   app.post('/api/admin/unanswered/add', (req: Request, res: Response) => {
@@ -387,6 +421,8 @@ async function startServer() {
       fileSize: '45 KB',
       chunksCount: 1
     }, [`Q: ${query}\nA: ${answer}`]);
+
+    store.markUnansweredResolved(query);
 
     res.json({ success: true, document: newDoc });
   });

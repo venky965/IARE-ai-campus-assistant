@@ -22,6 +22,30 @@ import {
   IARE_INSTITUTION_INFO
 } from '../data/iareKnowledgeSeed';
 
+export interface UserFeedbackEntry {
+  messageId: string;
+  sessionId?: string;
+  feedback: 'positive' | 'negative';
+  timestamp: string;
+}
+
+export interface QueryLogEntry {
+  id: string;
+  query: string;
+  timestamp: string;
+  latencyMs: number;
+  chunksCount: number;
+  sessionId?: string;
+  messageId?: string;
+  success: boolean;
+  answered: boolean;
+  department?: string;
+  topic?: string;
+  intent?: string;
+  error?: string;
+  resolvedByKb?: boolean;
+}
+
 interface StoreData {
   departments: Department[];
   faculty: Faculty[];
@@ -32,8 +56,8 @@ interface StoreData {
   sessions: ChatSession[];
   crawlLogs: CrawlLog[];
   crawlerStatus: CrawlerStatus;
-  userFeedbacks: { messageId: string; feedback: 'positive' | 'negative'; timestamp: string }[];
-  queryLogs: { id: string; query: string; timestamp: string; latencyMs: number; chunksCount: number; department?: string }[];
+  userFeedbacks: UserFeedbackEntry[];
+  queryLogs: QueryLogEntry[];
 }
 
 export class KnowledgeStore {
@@ -73,6 +97,21 @@ export class KnowledgeStore {
         if (!parsed.sessions || !Array.isArray(parsed.sessions)) {
           parsed.sessions = [];
         }
+        if (!Array.isArray(parsed.userFeedbacks)) {
+          parsed.userFeedbacks = [];
+        }
+        const seedDemoQueryIds = new Set(['q-1', 'q-2', 'q-3', 'q-4']);
+        parsed.queryLogs = Array.isArray(parsed.queryLogs)
+          ? parsed.queryLogs
+              .filter((q: any) => q && q.query && !seedDemoQueryIds.has(q.id))
+              .map((q: any) => ({
+                ...q,
+                latencyMs: typeof q.latencyMs === 'number' && Number.isFinite(q.latencyMs) ? q.latencyMs : 0,
+                chunksCount: typeof q.chunksCount === 'number' && Number.isFinite(q.chunksCount) ? q.chunksCount : 0,
+                success: q.success !== undefined ? Boolean(q.success) : true,
+                answered: q.answered !== undefined ? Boolean(q.answered) : true
+              }))
+          : [];
         return parsed;
       }
     } catch (err) {
@@ -130,12 +169,7 @@ export class KnowledgeStore {
         lastCrawlTime: new Date(Date.now() - 1800000).toISOString()
       },
       userFeedbacks: [],
-      queryLogs: [
-        { id: 'q-1', query: 'Who is the HOD of CSE department?', timestamp: new Date(Date.now() - 120000).toISOString(), latencyMs: 380, chunksCount: 4, department: 'CSE' },
-        { id: 'q-2', query: 'What is the attendance condonation criteria in R20 regulations?', timestamp: new Date(Date.now() - 340000).toISOString(), latencyMs: 520, chunksCount: 6, department: 'Academic' },
-        { id: 'q-3', query: 'What is the highest package in IARE placements?', timestamp: new Date(Date.now() - 650000).toISOString(), latencyMs: 410, chunksCount: 5, department: 'Placements' },
-        { id: 'q-4', query: 'How to contact the Principal office?', timestamp: new Date(Date.now() - 950000).toISOString(), latencyMs: 290, chunksCount: 3, department: 'Admin' }
-      ]
+      queryLogs: []
     };
   }
 
@@ -325,7 +359,7 @@ export class KnowledgeStore {
     return doc;
   }
 
-  public addChatMessage(message: ChatMessage, sessionId?: string): void {
+  public addChatMessage(message: ChatMessage, sessionId?: string): string | undefined {
     this.data.messages.push(message);
     if (this.data.messages.length > 100) {
       this.data.messages = this.data.messages.slice(-100);
@@ -367,6 +401,7 @@ export class KnowledgeStore {
     }
 
     this.saveData();
+    return targetSession?.id;
   }
 
   public clearChatHistory(sessionId?: string): void {
@@ -382,120 +417,437 @@ export class KnowledgeStore {
     this.saveData();
   }
 
-  public recordFeedback(messageId: string, feedback: 'positive' | 'negative'): void {
+  public recordFeedback(messageId: string, feedback: 'positive' | 'negative', sessionId?: string): void {
     const msg = this.data.messages.find(m => m.id === messageId);
     if (msg) {
       msg.feedback = feedback;
     }
-    this.data.userFeedbacks.push({
-      messageId,
-      feedback,
-      timestamp: new Date().toISOString()
-    });
-    this.saveData();
-  }
 
-  public recordQuery(query: string, latencyMs: number, chunksCount: number, department?: string): void {
-    this.data.queryLogs.unshift({
-      id: `q-${Date.now()}`,
-      query,
-      timestamp: new Date().toISOString(),
-      latencyMs,
-      chunksCount,
-      department
-    });
-    if (this.data.queryLogs.length > 100) {
-      this.data.queryLogs = this.data.queryLogs.slice(0, 100);
+    let resolvedSessionId = sessionId;
+    for (const session of this.data.sessions || []) {
+      const sMsg = (session.messages || []).find(m => m.id === messageId);
+      if (sMsg) {
+        sMsg.feedback = feedback;
+        if (!resolvedSessionId) {
+          resolvedSessionId = session.id;
+        }
+      }
+    }
+
+    const nowIso = new Date().toISOString();
+    const existingIdx = this.data.userFeedbacks.findIndex(f => f.messageId === messageId);
+    if (existingIdx >= 0) {
+      this.data.userFeedbacks[existingIdx] = {
+        messageId,
+        sessionId: resolvedSessionId || this.data.userFeedbacks[existingIdx].sessionId,
+        feedback,
+        timestamp: nowIso
+      };
+    } else {
+      this.data.userFeedbacks.push({
+        messageId,
+        sessionId: resolvedSessionId,
+        feedback,
+        timestamp: nowIso
+      });
     }
     this.saveData();
   }
 
-  public getAnalytics(): AnalyticsData {
-    const positiveCount = this.data.userFeedbacks.filter(f => f.feedback === 'positive').length;
-    const negativeCount = this.data.userFeedbacks.filter(f => f.feedback === 'negative').length;
-    const totalFeedback = positiveCount + negativeCount;
-    const posPercent = totalFeedback > 0 ? Math.round((positiveCount / totalFeedback) * 100) : 75;
-    const negPercent = totalFeedback > 0 ? Math.round((negativeCount / totalFeedback) * 100) : 10;
-    const neutralPercent = Math.max(0, 100 - (posPercent + negPercent));
+  public classifyAnalyticsTopic(
+    query: string,
+    department?: string,
+    classification?: string
+  ): { topic: string; shortName: string } {
+    const q = (query || '').toLowerCase();
 
-    const totalQueries = 1420 + this.data.queryLogs.length;
+    if (/\b(form|download|pdf|template|latex|proforma|bonafide|undertaking|application form|noc)\b/i.test(q)) {
+      return { topic: 'Official Forms & Downloads', shortName: 'Forms' };
+    }
+    if (/\b(placement|package|salary|lpa|ctc|recruit|company|companies|pat|internship|job)\b/i.test(q)) {
+      return { topic: 'Placements & Career Guidance (PAT)', shortName: 'Placements' };
+    }
+    if (/\b(attendance|condonation|detained|detention|r20|r22|regulation|exam|ciat|see|credit|cgpa|sgpa|syllabus|backlog|supplementary|hall ticket|grading)\b/i.test(q)) {
+      return { topic: 'Academic Regulations & Exams', shortName: 'Regulations' };
+    }
+    if (/\b(admission|eamcet|ecet|fee|tuition|scholarship|intake|seat|cutoff|eligibility)\b/i.test(q)) {
+      return { topic: 'Admissions & Fee Structure', shortName: 'Admissions' };
+    }
+    if (/\b(hostel|bus|transport|library|timings|canteen|cafeteria|mess|sports|wifi|samvidha)\b/i.test(q)) {
+      return { topic: 'Campus Facilities & Portals', shortName: 'Facilities' };
+    }
+    if (
+      department ||
+      /\b(hod|head of department|principal|dean|coe|controller|faculty|professor|deputy|staff|cabin|email|contact|department|cse|ece|eee|aero|civil|mech|mba|h&s)\b/i.test(q)
+    ) {
+      return { topic: 'Departments & Faculty Directory', shortName: 'Directory' };
+    }
+    if (classification === 'identity_and_purpose' || /^(hi|hello|hey|hlo|thanks|thank you|bye|good morning|good afternoon|good evening|who are you|what can you do)/i.test(q.trim())) {
+      return { topic: 'Assistant & Portal Guidance', shortName: 'Assistant' };
+    }
+    if (classification === 'general_knowledge') {
+      return { topic: 'General Academic Concepts', shortName: 'Concepts' };
+    }
+    return { topic: 'General Campus Inquiries', shortName: 'General' };
+  }
 
-    // Generate continuous 30-day timeline for user engagement and query trends
-    const now = new Date();
-    const dailyTrends30d: DailyEngagementTrend[] = [];
-    const baseQueries = [38, 44, 49, 56, 52, 28, 22, 42, 50, 58, 64, 71, 33, 26, 48, 55, 74, 82, 78, 39, 31, 52, 61, 68, 86, 91, 44, 37, 64, 76];
-    const baseUsers = [25, 30, 35, 41, 38, 17, 14, 28, 34, 40, 45, 50, 21, 18, 32, 38, 51, 59, 54, 25, 19, 36, 42, 47, 62, 67, 30, 24, 45, 54];
+  public recordQuery(entry: {
+    query: string;
+    latencyMs: number;
+    chunksCount: number;
+    sessionId?: string;
+    messageId?: string;
+    success: boolean;
+    answered: boolean;
+    department?: string;
+    topic?: string;
+    intent?: string;
+    error?: string;
+  }): QueryLogEntry {
+    const resolvedTopic = entry.topic || this.classifyAnalyticsTopic(entry.query, entry.department).topic;
+    const logEntry: QueryLogEntry = {
+      id: `q-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      query: entry.query,
+      timestamp: new Date().toISOString(),
+      latencyMs: Math.max(0, Math.round(entry.latencyMs)),
+      chunksCount: Math.max(0, entry.chunksCount),
+      sessionId: entry.sessionId,
+      messageId: entry.messageId,
+      success: entry.success,
+      answered: entry.answered,
+      department: entry.department,
+      topic: resolvedTopic,
+      intent: entry.intent,
+      error: entry.error
+    };
 
-    for (let i = 29; i >= 0; i--) {
-      const d = new Date(now.getTime() - i * 24 * 60 * 60 * 1000);
-      const dateStr = d.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
-      const fullDate = d.toISOString().split('T')[0];
-      const idx = 29 - i;
-      let qCount = baseQueries[idx] || 50;
-      let uCount = baseUsers[idx] || 35;
+    this.data.queryLogs.unshift(logEntry);
+    if (this.data.queryLogs.length > 5000) {
+      this.data.queryLogs = this.data.queryLogs.slice(0, 5000);
+    }
+    this.saveData();
+    return logEntry;
+  }
 
-      // Integrate today's live recorded queries from the current session
-      if (i === 0) {
-        qCount += this.data.queryLogs.length;
-        uCount += Math.min(30, Math.ceil(this.data.queryLogs.length * 0.7));
+  public markUnansweredResolved(query: string): void {
+    const normalized = query.trim().toLowerCase();
+    let changed = false;
+    for (const log of this.data.queryLogs) {
+      if (log.query.trim().toLowerCase() === normalized && (!log.success || !log.answered) && !log.resolvedByKb) {
+        log.resolvedByKb = true;
+        changed = true;
       }
+    }
+    if (changed) {
+      this.saveData();
+    }
+  }
 
-      dailyTrends30d.push({
+  private buildDailyTimeline(logs: QueryLogEntry[], daysCount: number, now: Date): DailyEngagementTrend[] {
+    const dayBuckets = new Map<string, {
+      date: string;
+      fullDate: string;
+      queries: number;
+      sessions: Set<string>;
+      totalLatency: number;
+      successCount: number;
+      failureCount: number;
+    }>();
+
+    const orderedKeys: string[] = [];
+    for (let i = daysCount - 1; i >= 0; i--) {
+      const d = new Date(now.getTime() - i * 24 * 60 * 60 * 1000);
+      const fullDate = d.toISOString().split('T')[0];
+      const dateStr = d.toLocaleDateString('en-US', { month: 'short', day: 'numeric', timeZone: 'UTC' });
+      orderedKeys.push(fullDate);
+      dayBuckets.set(fullDate, {
         date: dateStr,
         fullDate,
-        queries: qCount,
-        activeUsers: uCount,
-        avgLatencyMs: Math.round(370 + Math.sin(idx) * 40)
+        queries: 0,
+        sessions: new Set<string>(),
+        totalLatency: 0,
+        successCount: 0,
+        failureCount: 0
       });
     }
 
-    const topicCounts: Record<string, { count: number; shortName: string }> = {
-      'Academic Regulations & Exam Rules': { count: 320, shortName: 'Regulations' },
-      'CSE & AI/ML Department Faculty': { count: 280, shortName: 'CSE / AI' },
-      'Placement & Salary Stats (PAT Office)': { count: 250, shortName: 'Placements' },
-      'Admissions & EAMCET Cutoffs': { count: 190, shortName: 'Admissions' },
-      'Autonomous Academic Calendar & CIAT': { count: 180, shortName: 'Calendar' },
-      'Campus Hostels & Bus Transportation': { count: 140, shortName: 'Hostel/Bus' },
-      'Central Library & IEEE Access': { count: 60, shortName: 'Library' }
+    for (const log of logs) {
+      const parsedDate = new Date(log.timestamp);
+      if (Number.isNaN(parsedDate.getTime())) continue;
+      const fullDate = parsedDate.toISOString().split('T')[0];
+      const bucket = dayBuckets.get(fullDate);
+      if (!bucket) continue;
+
+      bucket.queries += 1;
+      bucket.totalLatency += Math.max(0, log.latencyMs || 0);
+      if (log.success && log.answered) {
+        bucket.successCount += 1;
+      } else {
+        bucket.failureCount += 1;
+      }
+      if (log.sessionId && log.sessionId.trim()) {
+        bucket.sessions.add(log.sessionId.trim());
+      } else {
+        bucket.sessions.add('legacy-default');
+      }
+    }
+
+    return orderedKeys.map(key => {
+      const b = dayBuckets.get(key)!;
+      const activeSessCount = b.sessions.size;
+      return {
+        date: b.date,
+        fullDate: b.fullDate,
+        queries: b.queries,
+        activeUsers: activeSessCount,
+        activeSessions: activeSessCount,
+        avgLatencyMs: b.queries > 0 ? Math.round(b.totalLatency / b.queries) : 0,
+        successCount: b.successCount,
+        failureCount: b.failureCount
+      };
+    });
+  }
+
+  public getAnalytics(daysParam: number = 30): AnalyticsData {
+    const days: 7 | 14 | 30 = daysParam === 7 ? 7 : daysParam === 14 ? 14 : 30;
+    const now = new Date();
+    const cleanLogs = this.data.queryLogs || [];
+
+    const dayKeyForOffset = (offsetDays: number) =>
+      new Date(now.getTime() - offsetDays * 24 * 60 * 60 * 1000).toISOString().split('T')[0];
+
+    const todayKey = dayKeyForOffset(0);
+    const startKeyForDays = (dCount: number) => dayKeyForOffset(dCount - 1);
+    const prevStartKeyForDays = (dCount: number) => dayKeyForOffset(dCount * 2 - 1);
+
+    const filterByDateKeys = <T extends { timestamp: string }>(items: T[], startKey: string, endKeyInclusive: string): T[] => {
+      return items.filter(item => {
+        const dt = new Date(item.timestamp);
+        if (Number.isNaN(dt.getTime())) return false;
+        const key = dt.toISOString().split('T')[0];
+        return key >= startKey && key <= endKeyInclusive;
+      });
     };
 
+    const windowStartKey = startKeyForDays(days);
+    const prevWindowStartKey = prevStartKeyForDays(days);
+    const prevWindowEndKey = dayKeyForOffset(days);
+
+    const logs7d = filterByDateKeys(cleanLogs, startKeyForDays(7), todayKey);
+    const logs14d = filterByDateKeys(cleanLogs, startKeyForDays(14), todayKey);
+    const logs30d = filterByDateKeys(cleanLogs, startKeyForDays(30), todayKey);
+
+    const logsInWindow = days === 7 ? logs7d : days === 14 ? logs14d : logs30d;
+    const logsInPrevWindow = filterByDateKeys(cleanLogs, prevWindowStartKey, prevWindowEndKey);
+
+    const hasPriorPeriodData = logsInPrevWindow.length > 0;
+    const queriesTrendPercent = hasPriorPeriodData
+      ? Number((((logsInWindow.length - logsInPrevWindow.length) / logsInPrevWindow.length) * 100).toFixed(1))
+      : 0;
+
+    // Real latency metrics in window
+    const latencies = logsInWindow
+      .map(l => (typeof l.latencyMs === 'number' && Number.isFinite(l.latencyMs) ? Math.max(0, l.latencyMs) : 0))
+      .sort((a, b) => a - b);
+
+    const avgLatencyMs = latencies.length > 0
+      ? Math.round(latencies.reduce((sum, val) => sum + val, 0) / latencies.length)
+      : 0;
+    const p95Idx = latencies.length > 0 ? Math.min(latencies.length - 1, Math.floor(0.95 * (latencies.length - 1))) : 0;
+    const p95LatencyMs = latencies.length > 0 ? latencies[p95Idx] : 0;
+
+    const avgResponseTimeSec = Number((avgLatencyMs / 1000).toFixed(2));
+    const p95ResponseTimeSec = Number((p95LatencyMs / 1000).toFixed(2));
+
+    // Real success & resolution metrics
+    const successfulQueries = logsInWindow.filter(l => l.success !== false).length;
+    const failedQueries = logsInWindow.length - successfulQueries;
+    const answeredQueries = logsInWindow.filter(l => l.success !== false && l.answered !== false).length;
+
+    const resolutionRatePercent = logsInWindow.length > 0
+      ? Number(((answeredQueries / logsInWindow.length) * 100).toFixed(1))
+      : 0;
+    const successRatePercent = logsInWindow.length > 0
+      ? Number(((successfulQueries / logsInWindow.length) * 100).toFixed(1))
+      : 0;
+
+    // Real active sessions in window
+    const activeSessionIds = new Set<string>();
+    for (const log of logsInWindow) {
+      if (log.sessionId && log.sessionId.trim()) {
+        activeSessionIds.add(log.sessionId.trim());
+      } else {
+        activeSessionIds.add('legacy-default');
+      }
+    }
+    for (const sess of this.data.sessions || []) {
+      if (sess.messages && sess.messages.length > 0 && sess.updatedAt) {
+        const dt = new Date(sess.updatedAt);
+        if (!Number.isNaN(dt.getTime())) {
+          const key = dt.toISOString().split('T')[0];
+          if (key >= windowStartKey && key <= todayKey) {
+            activeSessionIds.add(sess.id);
+          }
+        }
+      }
+    }
+    const activeSessions = activeSessionIds.size;
+
+    // Real daily trends (7d, 14d, 30d)
+    const dailyTrends30d = this.buildDailyTimeline(logs30d, 30, now);
+    const dailyTrends = days === 30 ? dailyTrends30d : dailyTrends30d.slice(-days);
+
+    let peakDailyQueries = 0;
+    let peakDailyDate = '';
+    for (const dayItem of dailyTrends) {
+      if (dayItem.queries > peakDailyQueries) {
+        peakDailyQueries = dayItem.queries;
+        peakDailyDate = dayItem.date;
+      }
+    }
+    const avgDailyQueries = dailyTrends.length > 0
+      ? Number((logsInWindow.length / dailyTrends.length).toFixed(1))
+      : 0;
+
+    // Real user satisfaction breakdown (only from submitted feedback in window, deduplicated by messageId)
+    const feedbacksInWindow = filterByDateKeys(this.data.userFeedbacks || [], windowStartKey, todayKey);
+    const latestFeedbackByMsg = new Map<string, UserFeedbackEntry>();
+    for (const fb of feedbacksInWindow) {
+      latestFeedbackByMsg.set(fb.messageId, fb);
+    }
+    const uniqueFeedbacks = Array.from(latestFeedbackByMsg.values());
+    const positiveCount = uniqueFeedbacks.filter(f => f.feedback === 'positive').length;
+    const negativeCount = uniqueFeedbacks.filter(f => f.feedback === 'negative').length;
+    const totalFeedback = positiveCount + negativeCount;
+
+    const posPercent = totalFeedback > 0 ? Math.round((positiveCount / totalFeedback) * 100) : 0;
+    const negPercent = totalFeedback > 0 ? Math.round((negativeCount / totalFeedback) * 100) : 0;
+    const neutralPercent = totalFeedback > 0 ? Math.max(0, 100 - (posPercent + negPercent)) : 0;
+
+    // Real topic distribution in window
+    const topicMap = new Map<string, { topic: string; shortName: string; count: number }>();
+    for (const log of logsInWindow) {
+      const classified = this.classifyAnalyticsTopic(log.query, log.department);
+      const topicName = log.topic || classified.topic;
+      const shortName = topicName === classified.topic
+        ? classified.shortName
+        : topicName.split(/[\s&]+/).slice(0, 2).join(' ');
+      const existing = topicMap.get(topicName);
+      if (existing) {
+        existing.count += 1;
+      } else {
+        topicMap.set(topicName, { topic: topicName, shortName, count: 1 });
+      }
+    }
+    const topicPopularity = Array.from(topicMap.values())
+      .sort((a, b) => b.count - a.count)
+      .map(t => ({
+        topic: t.topic,
+        shortName: t.shortName,
+        count: t.count,
+        volume: (t.count >= 5 ? 'high' : 'medium') as 'high' | 'medium'
+      }));
+
+    // Real response latency history
+    const responsePerformance = logsInWindow
+      .slice(0, 20)
+      .reverse()
+      .map(log => ({
+        timestamp: new Date(log.timestamp).toLocaleTimeString('en-US', {
+          hour: '2-digit',
+          minute: '2-digit',
+          hour12: false,
+          timeZone: 'UTC'
+        }),
+        latencyMs: log.latencyMs,
+        query: log.query,
+        success: log.success && log.answered
+      }));
+
+    // Real unanswered / failed questions backlog
+    const existingFaqTitles = new Set(
+      (this.data.documents || [])
+        .filter(d => d.title && d.title.startsWith('FAQ: '))
+        .map(d => d.title.slice(5).trim().toLowerCase())
+    );
+    const unresolvedMap = new Map<string, { id: string; query: string; latestTs: number; count: number }>();
+    for (const log of cleanLogs) {
+      if ((log.success === false || log.answered === false) && !log.resolvedByKb) {
+        const key = log.query.trim().toLowerCase();
+        if (!key || existingFaqTitles.has(key)) continue;
+        const ts = new Date(log.timestamp).getTime() || 0;
+        const prev = unresolvedMap.get(key);
+        if (prev) {
+          prev.count += 1;
+          if (ts > prev.latestTs) {
+            prev.latestTs = ts;
+            prev.query = log.query.trim();
+          }
+        } else {
+          unresolvedMap.set(key, {
+            id: log.id,
+            query: log.query.trim(),
+            latestTs: ts,
+            count: 1
+          });
+        }
+      }
+    }
+    const unansweredQuestions = Array.from(unresolvedMap.values())
+      .sort((a, b) => b.latestTs - a.latestTs)
+      .slice(0, 15)
+      .map(u => ({
+        id: u.id,
+        query: u.query,
+        timeAgo: this.formatTimeAgo(new Date(u.latestTs || Date.now())),
+        count: u.count
+      }));
+
     return {
-      totalQueries30d: totalQueries,
-      queriesTrendPercent: 18.4,
-      avgResponseTimeSec: 0.45,
-      resolutionRatePercent: 94.2,
-      activeUsers: 840,
-      topicPopularity: Object.entries(topicCounts).map(([topic, val]) => ({
-        topic,
-        shortName: val.shortName,
-        count: val.count,
-        volume: val.count > 200 ? 'high' : 'medium'
-      })),
+      days,
+      totalQueries30d: logs30d.length,
+      totalQueriesInRange: logsInWindow.length,
+      totalQueriesAllTime: cleanLogs.length,
+      totalQueries7d: logs7d.length,
+      totalQueries14d: logs14d.length,
+      queriesTrendPercent,
+      hasPriorPeriodData,
+      avgResponseTimeSec,
+      avgLatencyMs,
+      p95ResponseTimeSec,
+      p95LatencyMs,
+      resolutionRatePercent,
+      successRatePercent,
+      successfulQueries,
+      failedQueries,
+      activeUsers: activeSessions,
+      activeSessions,
+      peakDailyQueries,
+      peakDailyDate,
+      avgDailyQueries,
+      topicPopularity,
       userSatisfaction: {
         positive: posPercent,
         neutral: neutralPercent,
-        negative: negPercent
+        negative: negPercent,
+        positiveCount,
+        neutralCount: 0,
+        negativeCount,
+        totalFeedback
       },
-      responsePerformance: [
-        { timestamp: '09:00', latencyMs: 380 },
-        { timestamp: '10:00', latencyMs: 420 },
-        { timestamp: '11:00', latencyMs: 350 },
-        { timestamp: '12:00', latencyMs: 490 },
-        { timestamp: '13:00', latencyMs: 410 },
-        { timestamp: '14:00', latencyMs: 390 },
-        { timestamp: '15:00', latencyMs: 460 }
-      ],
+      responsePerformance,
+      dailyTrends,
       dailyTrends30d,
-      unansweredQuestions: [
-        { id: 'u-1', query: 'What is the schedule for 2025 Aeromodelling workshop?', timeAgo: '2h ago', count: 8 },
-        { id: 'u-2', query: 'How to apply for IEEE Student Branch travel grant?', timeAgo: '5h ago', count: 5 },
-        { id: 'u-3', query: 'Are German language electives offered in 3rd year?', timeAgo: '1d ago', count: 3 }
-      ],
-      activityLogs: this.data.queryLogs.slice(0, 8).map(q => ({
+      unansweredQuestions,
+      activityLogs: logsInWindow.slice(0, 10).map(q => ({
         id: q.id,
         query: q.query,
         timeAgo: this.formatTimeAgo(new Date(q.timestamp)),
-        department: q.department || 'General'
+        department: q.department || q.topic || 'General',
+        latencyMs: q.latencyMs,
+        success: q.success,
+        answered: q.answered,
+        sessionId: q.sessionId
       }))
     };
   }

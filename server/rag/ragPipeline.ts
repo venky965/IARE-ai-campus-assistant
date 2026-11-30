@@ -1,6 +1,6 @@
 import { GoogleGenAI } from '@google/genai';
 import { store } from '../db/store';
-import { KnowledgeChunk, SourceCitation, RetrievalDebugResult, PromptEnhancementResult, FacultyProfileRAGResult, Faculty, Department } from '../../src/types';
+import { KnowledgeChunk, SourceCitation, RetrievalDebugResult, PromptEnhancementResult, FacultyProfileRAGResult, Faculty, Department, DocumentItem } from '../../src/types';
 import { IARE_INSTITUTION_INFO } from '../data/iareKnowledgeSeed';
 import { DEPARTMENT_CADRE_SUMMARY } from '../data/facultyRoster';
 import { promptEnhancer } from './promptEnhancer';
@@ -182,8 +182,8 @@ export class RagPipeline {
     if (!text) return false;
     const qLower = text.toLowerCase().trim();
 
-    // If query is about assistant identity/purpose, that takes precedence
-    if (this.isIdentityOrPurposeQuery(text)) {
+    // If query is about assistant identity/purpose or downloadable forms, that takes precedence
+    if (this.isIdentityOrPurposeQuery(text) || this.isFormOrDownloadQuery(text)) {
       return false;
     }
 
@@ -216,6 +216,256 @@ export class RagPipeline {
       return 'general_knowledge';
     }
     return 'iare_institutional';
+  }
+
+  // Detect if user is asking for downloadable forms, templates, proformas, or form codes (S1, S37, F34, A1, L12)
+  public isFormOrDownloadQuery(query: string): boolean {
+    if (!query) return false;
+    const qLower = query.toLowerCase().trim();
+
+    // Direct form code pattern (e.g., S1, S2.1, S37, S44, F34, A20, L12)
+    if (/\b([sfal]\s*[-]?\s*\d+(?:\.\d+)?)\b/i.test(qLower)) {
+      const codeMatch = qLower.match(/\b([sfal]\s*[-]?\s*\d+(?:\.\d+)?)\b/i);
+      const code = codeMatch ? codeMatch[1].toLowerCase() : '';
+      // Exclude non-form academic batch codes like r20, r22, b1
+      if (/^[sfal]/.test(code)) return true;
+    }
+
+    const hasDownloadCue = /\b(form|forms|download|downloads|template|templates|latex|proforma|undertaking|application form|registration form|revaluation form|grace marks|grievance form|id card form|obe template|course description template)\b/i.test(qLower);
+    return hasDownloadCue;
+  }
+
+  // Search indexed official Downloads & Forms dynamically from store
+  public searchFormsAndDownloads(query: string, limit: number = 8): DocumentItem[] {
+    const qLower = query.toLowerCase().trim();
+    const formDocs = store.getDocuments().filter(d =>
+      d.category === 'Student Forms' ||
+      d.category === 'Faculty Forms' ||
+      d.category === 'Administrative Forms' ||
+      d.category === 'LaTeX Templates' ||
+      Boolean(d.formCode)
+    );
+
+    if (formDocs.length === 0) return [];
+
+    // Extract explicit form code if asked (e.g. "S5.1", "s37", "F 34")
+    const codeMatch = qLower.match(/\b([sfal]\s*[-_.]?\s*\d+(?:\.\d+)?)\b/i);
+    const normQueryCode = codeMatch ? codeMatch[1].replace(/[\s\-_]/g, '').toLowerCase() : null;
+
+    // Detect requested category bias
+    const wantsStudent = /\b(student|students|exam|examination|grace|condonation|attendance|grievance|registration|revaluation|bonafide|tc|transcript)\b/i.test(qLower);
+    const wantsFaculty = /\b(faculty|staff|teacher|professor|appraisal|audit|leave|device|faa)\b/i.test(qLower);
+    const wantsAdmin = /\b(administrative|admin|hospitality|transport|dining|esic|epf)\b/i.test(qLower);
+    const wantsLatex = /\b(latex|obe|course description|lecture notes|tech talk|template|complex engineering)\b/i.test(qLower);
+
+    const genericWords = new Set(['form', 'forms', 'download', 'downloads', 'link', 'links', 'get', 'find', 'where', 'how', 'give', 'official', 'iare', 'pdf', 'document', 'apply', 'application', 'template', 'templates']);
+    const queryTokens = this.tokenize(qLower).filter(t => !genericWords.has(t));
+
+    // Build quick lookup of chunks per documentId
+    const chunksByDoc = new Map<string, string>();
+    for (const c of store.getChunks()) {
+      if (c.category === 'Student Forms' || c.category === 'Faculty Forms' || c.category === 'Administrative Forms' || c.category === 'LaTeX Templates') {
+        const prev = chunksByDoc.get(c.documentId) || '';
+        chunksByDoc.set(c.documentId, prev + ' ' + c.text.toLowerCase());
+      }
+    }
+
+    const scored: Array<{ doc: DocumentItem; score: number }> = [];
+
+    for (const doc of formDocs) {
+      let score = 0;
+      const titleLow = doc.title.toLowerCase();
+      const docCodeLow = (doc.formCode || '').replace(/[\s\-_]/g, '').toLowerCase();
+      const chunkTextLow = chunksByDoc.get(doc.id) || '';
+
+      let codeMatched = false;
+      if (normQueryCode && docCodeLow === normQueryCode) {
+        score += 200;
+        codeMatched = true;
+      } else if (normQueryCode && docCodeLow.startsWith(normQueryCode + '.')) {
+        score += 120;
+        codeMatched = true;
+      }
+
+      let tokenHits = 0;
+      for (const token of queryTokens) {
+        const isShort = token.length <= 3;
+        const wordRegex = isShort ? new RegExp(`\\b${token.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i') : null;
+        const inTitle = wordRegex ? wordRegex.test(titleLow) : titleLow.includes(token);
+        const inChunk = wordRegex ? wordRegex.test(chunkTextLow) : chunkTextLow.includes(token);
+
+        if (inTitle) {
+          score += 22;
+          tokenHits++;
+        } else if (inChunk && token !== 'faculty' && token !== 'student' && token !== 'administrative') {
+          score += 6;
+          tokenHits++;
+        }
+      }
+
+      if (wantsStudent && doc.category === 'Student Forms') score += 5;
+      if (wantsFaculty && doc.category === 'Faculty Forms') score += 5;
+      if (wantsAdmin && doc.category === 'Administrative Forms') score += 5;
+      if (wantsLatex && doc.category === 'LaTeX Templates') score += 8;
+
+      // Bonus for multi-word exact phrase match in title
+      if (queryTokens.length >= 2) {
+        const phrase = queryTokens.join(' ');
+        if (titleLow.includes(phrase)) score += 35;
+      }
+
+      if (normQueryCode) {
+        if (codeMatched) scored.push({ doc, score });
+      } else if (queryTokens.length === 0) {
+        // Generic browse query like "show student forms"
+        if (score >= 5) scored.push({ doc, score });
+      } else {
+        // Require genuine keyword relevance (avoid unrelated category padding)
+        const minHitsRequired = queryTokens.length >= 3 ? 2 : 1;
+        if (tokenHits >= minHitsRequired && score >= 18) {
+          scored.push({ doc, score });
+        }
+      }
+    }
+
+    scored.sort((a, b) => b.score - a.score);
+    return scored.slice(0, limit).map(s => s.doc);
+  }
+
+  // Check if a KnowledgeChunk is a raw Downloads/Form metadata chunk
+  private isFormMetadataChunk(chunk: KnowledgeChunk): boolean {
+    return (
+      chunk.category === 'Student Forms' ||
+      chunk.category === 'Faculty Forms' ||
+      chunk.category === 'Administrative Forms' ||
+      chunk.category === 'LaTeX Templates' ||
+      chunk.text.trim().startsWith('Form Title:')
+    );
+  }
+
+  // Extract clean structured info from a Downloads/Form chunk
+  private extractFormInfoFromChunk(chunk: KnowledgeChunk): {
+    title: string;
+    formCode?: string;
+    category: string;
+    fileType: string;
+    url: string;
+    parentPage: string;
+  } {
+    const titleMatch = chunk.text.match(/^Form Title:\s*(.+)$/m);
+    const codeMatch = chunk.text.match(/^Form Code:\s*(.+)$/m);
+    const catMatch = chunk.text.match(/^Category:\s*(.+)$/m);
+    const typeMatch = chunk.text.match(/^Document Type:\s*([A-Za-z0-9]+)/m);
+    const urlMatch = chunk.text.match(/^Official Download URL:\s*(https?:\/\/\S+)/m);
+    const parentMatch = chunk.text.match(/^Parent Webpage:\s*(https?:\/\/\S+)/m);
+
+    const url = urlMatch ? urlMatch[1].trim() : chunk.sourceUrl;
+    const ext = url.split('?')[0].split('.').pop()?.toUpperCase() || 'PDF';
+
+    return {
+      title: (titleMatch ? titleMatch[1].trim() : chunk.documentTitle).replace(/\s+/g, ' '),
+      formCode: codeMatch ? codeMatch[1].trim() : undefined,
+      category: catMatch ? catMatch[1].trim() : (chunk.category || 'Official Form'),
+      fileType: typeMatch ? typeMatch[1].trim() : ext,
+      url,
+      parentPage: parentMatch ? parentMatch[1].trim() : 'https://www.iare.ac.in/?q=downloads'
+    };
+  }
+
+  // Format plain institutional text chunks with highlighted key facts, structured bullets, and clickable links
+  private formatCleanChunkWithHighlights(rawText: string): string {
+    const lines = rawText.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+    const formattedLines: string[] = [];
+
+    const highlightPlainSegment = (seg: string): string => {
+      let s = seg;
+      s = s.replace(/\b(\d{1,3}(?:\.\d+)?%\s*(?:and|to|-|–)\s*\d{1,3}(?:\.\d+)?%|\d{1,3}(?:\.\d+)?%|less than \d+%|below \d+%)\b/gi, '==$1==');
+      s = s.replace(/\b(R16|R18|R20|R22|R24|UG20|PG21|BT23|MT23|MB23|NAAC 'A\+'|NAAC A\+)\b/g, '==$1==');
+      s = s.replace(/(₹\s?\d[\d,]*(?:\.\d+)?\s*(?:LPA|per annum|per year)?)/gi, '==$1==');
+      s = s.replace(/\b(\d+\s*Credits)\b/gi, '==$1==');
+      s = s.replace(/\b(NOT permitted|strictly detained|detained|mandatory)\b/g, '==$1==');
+      return s;
+    };
+
+    for (let i = 0; i < lines.length; i++) {
+      const rawLine = lines[i];
+
+      // Split on bare URLs so highlighting never alters inside URLs
+      const segments = rawLine.split(/(https?:\/\/[^\s)<>\]"]+)/g);
+      let line = segments
+        .map((seg) => {
+          if (/^https?:\/\//.test(seg)) {
+            const cleanUrl = seg.replace(/[.,;:!?]+$/, '');
+            const trailing = seg.slice(cleanUrl.length);
+            if (cleanUrl.includes('samvidha.iare.ac.in')) {
+              return `[SAMVIDHA Student Portal](${cleanUrl})${trailing}`;
+            }
+            if (cleanUrl.includes('q=downloads')) {
+              return `[IARE Downloads Portal](${cleanUrl})${trailing}`;
+            }
+            if (cleanUrl.includes('/sites/default/files/')) {
+              const fname = decodeURIComponent(cleanUrl.split('/').pop() || 'Official Document').replace(/[_-]+/g, ' ');
+              return `[Download ${fname}](${cleanUrl})${trailing}`;
+            }
+            return `[IARE Official Webpage](${cleanUrl})${trailing}`;
+          }
+          return highlightPlainSegment(seg);
+        })
+        .join('');
+
+      // Format header line ending in ':' at start
+      if (i === 0 && line.endsWith(':') && !line.startsWith('-') && !/^\d+\./.test(line)) {
+        formattedLines.push(`### ${line.slice(0, -1)}`);
+        continue;
+      }
+
+      // Format "- Label: Value" nicely with bold label
+      const bulletKV = line.match(/^[-•]\s*([^:]{2,55}):\s+(.+)$/);
+      if (bulletKV) {
+        formattedLines.push(`- **${bulletKV[1].trim()}:** ${bulletKV[2].trim()}`);
+        continue;
+      }
+
+      formattedLines.push(line);
+    }
+
+    return formattedLines.join('\n');
+  }
+
+  // Universal post-processor guaranteeing clean, professional Markdown formatting across all responses
+  public normalizeMarkdownFormatting(raw: string): string {
+    if (!raw) return '';
+    let text = raw.replace(/\r\n/g, '\n').trim();
+
+    // Fix ==**bold**== -> **==bold==** so bold+highlight never breaks or leaks raw ==
+    text = text.replace(/==\*\*([^*\n]+?)\*\*==/g, '**==$1==**');
+
+    // Replace stray unpaired == lines or unbalanced == tokens
+    text = text
+      .split('\n')
+      .map(line => {
+        const matches = line.match(/==/g);
+        if (matches && matches.length % 2 !== 0) {
+          return line.replace(/==/g, '');
+        }
+        return line;
+      })
+      .join('\n');
+
+    // Ensure proper spacing after Markdown heading hashes (#Heading -> # Heading)
+    text = text.replace(/^(#{1,4})([^\s#])/gm, '$1 $2');
+
+    // Ensure blank line before headings (unless at start of document)
+    text = text.replace(/([^\n])\n(#{1,4}\s+)/g, '$1\n\n$2');
+
+    // Ensure blank line before and after Markdown tables so GFM renders every table cleanly
+    text = text.replace(/([^\n])\n(\|[^\n]+\|\s*\n\|\s*:?-{2,})/g, '$1\n\n$2');
+    text = text.replace(/(\|[^\n]+\|)\n([^\n|\s])/g, '$1\n\n$2');
+
+    // Remove accidental excessive blank lines (3+ -> 2)
+    text = text.replace(/\n{3,}/g, '\n\n');
+
+    return text;
   }
 
   // Strip leading greeting prefix when a query contains both a greeting and an actual question
@@ -531,7 +781,7 @@ RAG solves this by decoupling **linguistic and reasoning intelligence** (handled
 #### 2. The 4-Stage Production RAG Pipeline
 1. **Document Ingestion & Chunking:** Unstructured documents (PDF handbooks, regulations, circulars, faculty rosters) are parsed, cleaned, and split into semantically coherent text chunks.
 2. **Embedding & Vector Storage:** Each chunk is converted into high-dimensional vector embeddings and indexed in a vector database or hybrid search index (e.g., combining BM25 keyword search with dense cosine similarity).
-3. **Retrieval & Relevance Scoring:** When a user poses a question, the system retrieves the top-$K$ most relevant, high-similarity chunks from the knowledge base.
+3. **Retrieval & Relevance Scoring:** When a user poses a question, the system retrieves the **top-K** most relevant, high-similarity chunks from the knowledge base.
 4. **Context Synthesis & Grounded Generation:** The retrieved evidence, along with strict system instructions (e.g., zero hallucination, verifiable citations), is injected into the LLM context prompt to generate a grounded, accurate answer with clickable source citations.
 
 #### 3. Core Advantages of RAG
@@ -1172,19 +1422,24 @@ At the **Institute of Aeronautical Engineering (Autonomous)**, curriculum course
     const isNotCse = effLower.includes('not cse') || effLower.includes('except cse') || effLower.includes('other than cse');
 
     for (const chunk of allChunks) {
+      const chunkTitleLow = (chunk.documentTitle || '').toLowerCase();
       const chunkTokens = this.tokenize(chunk.text + ' ' + (chunk.department || '') + ' ' + chunk.category + ' ' + chunk.documentTitle);
       const chunkLower = chunk.text.toLowerCase();
       const chunkDept = (chunk.department || '').toLowerCase();
+      const isFormChunk = this.isFormMetadataChunk(chunk);
 
       // Filter out pure CSE if user explicitly said "not cse" or is asking for AI&ML/DS specifically
       if (isNotCse && (chunkDept === 'computer science and engineering' || chunkDept === 'cse') && !chunkDept.includes('artificial') && !chunkDept.includes('data')) {
         continue;
       }
 
-      // Lexical match count
+      // Lexical match count across both text and document title
       let matchScore = 0;
       for (const token of queryTokens) {
-        if (chunkLower.includes(token)) {
+        if (chunkLower.includes(token) || chunkTitleLow.includes(token)) {
+          matchScore += 1.5;
+        }
+        if (isFormChunk && chunkTitleLow.includes(token)) {
           matchScore += 1.5;
         }
       }
@@ -1211,6 +1466,9 @@ At the **Institute of Aeronautical Engineering (Autonomous)**, curriculum course
       }
 
       // Specific intent boosts
+      if (this.isFormOrDownloadQuery(effLower) && isFormChunk) {
+        matchScore += 8.0;
+      }
       if (effLower.includes('admission') || effLower.includes('eligibility') || effLower.includes('eamcet') || effLower.includes('apply') || effLower.includes('intake')) {
         if (chunk.category === 'Admissions' || chunk.id.includes('adm')) {
           matchScore += 14.0;
@@ -1234,10 +1492,10 @@ At the **Institute of Aeronautical Engineering (Autonomous)**, curriculum course
         matchScore += 10.0;
       }
       if (effLower.includes('attendance') && (chunk.category === 'Regulations' || chunkLower.includes('attendance'))) {
-        matchScore += 10.0;
+        matchScore += isFormChunk ? 3.0 : 12.0;
       }
       if (effLower.includes('regulation') && chunk.category === 'Regulations') {
-        matchScore += 10.0;
+        matchScore += 12.0;
       }
       if (effLower.includes('placement') && (chunk.category === 'Placements' || chunkLower.includes('package') || chunkLower.includes('recruit') || chunkLower.includes('placement'))) {
         matchScore += 10.0;
@@ -1311,7 +1569,6 @@ At the **Institute of Aeronautical Engineering (Autonomous)**, curriculum course
     if (classification === 'identity_and_purpose') {
       const identityResponse = this.getIdentityAndPurposeResponse();
       const latencyMs = Date.now() - startTime;
-      store.recordQuery(query, latencyMs, 0, 'General');
 
       return {
         answer: identityResponse,
@@ -1351,7 +1608,6 @@ At the **Institute of Aeronautical Engineering (Autonomous)**, curriculum course
     if (this.isGreeting(query)) {
       const greetingResponse = this.getUnifiedGreetingResponse();
       const latencyMs = Date.now() - startTime;
-      store.recordQuery(query, latencyMs, 0, 'General');
 
       return {
         answer: greetingResponse,
@@ -1384,7 +1640,6 @@ At the **Institute of Aeronautical Engineering (Autonomous)**, curriculum course
     if (this.isFarewellOrThanks(query)) {
       const thanksResponse = `You're very welcome! 😊 I'm always here to help you navigate academic regulations, department contacts, exam rules, or campus facilities at IARE.\n\nIs there anything else you'd like to check today?`;
       const latencyMs = Date.now() - startTime;
-      store.recordQuery(query, latencyMs, 0, 'General');
       return {
         answer: thanksResponse,
         citations: [],
@@ -1406,7 +1661,6 @@ At the **Institute of Aeronautical Engineering (Autonomous)**, curriculum course
     if (this.isHowAreYou(query)) {
       const statusResponse = `I'm doing great, thank you for asking! 😊 I'm fully synchronized with IARE's latest autonomous regulations, academic departments, exam branch guidelines, and campus resources.\n\nHow can I help you today? Feel free to ask about courses, faculty, exam schedules on SAMVIDHA, or placements!`;
       const latencyMs = Date.now() - startTime;
-      store.recordQuery(query, latencyMs, 0, 'General');
       return {
         answer: statusResponse,
         citations: [],
@@ -1468,6 +1722,23 @@ At the **Institute of Aeronautical Engineering (Autonomous)**, curriculum course
       }
     }
 
+    // Include matching downloadable forms in citations when relevant
+    if (this.isFormOrDownloadQuery(normalizedQuery)) {
+      const formMatches = this.searchFormsAndDownloads(normalizedQuery, 5);
+      for (const fm of formMatches) {
+        if (!seenUrls.has(fm.sourceUrl)) {
+          seenUrls.add(fm.sourceUrl);
+          citations.push({
+            id: `cit-form-${fm.id}`,
+            title: fm.title,
+            type: `${fm.category} (${fm.type})`,
+            url: fm.sourceUrl,
+            department: fm.department
+          });
+        }
+      }
+    }
+
     // For educational/general concept queries, ensure relevant academic citations are linked
     if (this.isGeneralConceptQuery(normalizedQuery)) {
       const qLow = normalizedQuery.toLowerCase();
@@ -1524,7 +1795,22 @@ At the **Institute of Aeronautical Engineering (Autonomous)**, curriculum course
     if (retrievedChunks.length > 0) {
       contextBlocks.push(
         `=== RETRIEVED IARE KNOWLEDGE CHUNKS & REGULATIONS ===\n` +
-        retrievedChunks.map((c, i) => `[Source ${i + 1}: ${c.documentTitle} | Page ${c.pageNumber || 1} | Category: ${c.category}]\n${c.text}`).join('\n\n')
+        retrievedChunks.map((c, i) => {
+          if (this.isFormMetadataChunk(c)) {
+            const info = this.extractFormInfoFromChunk(c);
+            return `[Source ${i + 1}: Official Downloadable Form]\nTitle: ${info.title}\nCategory: ${info.category}\nFile Type: ${info.fileType}\nClickable Link: [${info.title} (${info.fileType})](${info.url})`;
+          }
+          return `[Source ${i + 1}: ${c.documentTitle} | Page ${c.pageNumber || 1} | Category: ${c.category}]\n${c.text}`;
+        }).join('\n\n')
+      );
+    }
+
+    // Also include matching official downloadable forms in Gemini context when relevant
+    const matchingForms = this.searchFormsAndDownloads(normalizedQuery, 5);
+    if (matchingForms.length > 0) {
+      contextBlocks.push(
+        `=== MATCHING OFFICIAL IARE DOWNLOADABLE FORMS (https://www.iare.ac.in/?q=downloads) ===\n` +
+        matchingForms.map((f, i) => `${i + 1}. ${f.title} (${f.category}, ${f.type}) -> Clickable Link: [Download ${f.title}](${f.sourceUrl})`).join('\n')
       );
     }
 
@@ -1571,26 +1857,29 @@ KEY ACADEMIC REGULATIONS (R20 & R22):
 
 YOUR CORE BEHAVIOR & REASONING GUIDELINES:
 1. **Natural Conversational Intelligence**: Talk naturally, warmly, and fluidly. Understand student phrasing, everyday English, typos, indirect questions, and multi-turn context.
-2. **College-Specific vs General Knowledge Questions**:
-   - For **college-specific questions** (IARE faculty, HODs, leadership, departments, admissions, fee structures, R20/R22 attendance rules, exam branch, library timings, bus routes, hostels, placements):
+2. **Formatting, Highlighting & Ordered Clickable Links (CRITICAL)**:
+   - Always format every response cleanly and professionally with clear headings (\`### ...\`), short scannable paragraphs, bullet points, and well-aligned GFM Markdown tables (\`| Column 1 | Column 2 |\` with a blank line before and after the table) whenever presenting schedules, departments, grading scales, comparisons, or rosters.
+   - **Highlight important facts, thresholds, numbers, grades, regulations, form codes, and statuses** in **bold** (\`**...**\`) and optional \`==highlighted text==\` for key rules/thresholds. NEVER output raw Markdown or LaTeX syntax (no \`$...$\` math formulas or broken table pipes) and NEVER dump raw metadata lines (\`Form Title:\`, \`Official Download URL:\`).
+   - Present all downloadable forms, PDFs, and official webpages in a **clean, numbered/ordered list** using clickable Markdown links (\`1. **S37: Undertaking Form for Seeking Condonation** — [Open / Download PDF](https://...)\`) so users can open every link directly from the chat. NEVER output raw bare URLs as plain text paragraphs.
+3. **College-Specific vs General Knowledge Questions**:
+   - For **college-specific questions** (IARE faculty, HODs, leadership, departments, admissions, fee structures, R20/R22 attendance rules, exam branch, library timings, bus routes, hostels, placements, official forms):
      * Strictly ground your answer in the provided verified IARE knowledge base, primer, and retrieved records.
      * Include official facts, names, @iare.ac.in emails, physical cabin rooms, and verified designations.
-     * Always provide clickable official links (e.g. [IARE Portal](https://www.iare.ac.in), [SAMVIDHA ERP](https://samvidha.iare.ac.in)).
-     * Never invent college information or create fake citations.
+     * Never invent college information, URLs, or fake citations.
    - For **general questions** (academic concepts, computer science, programming, science, mathematics, definitions, study guidance, world knowledge):
      * Use your general knowledge and intelligence to provide clear, thorough, accurate, and helpful explanations.
      * When relevant, connect the concept to how students study it in relevant engineering departments at colleges like IARE (e.g. Machine Learning in CSE-AIML, Aerodynamics in Aeronautical).
-   - If official IARE information on a specific college detail is unavailable, state the limitation clearly, offer general guidance if appropriate, and direct the student to official campus desks (samvidha.iare.ac.in or iare.ac.in). Clearly distinguish general knowledge from verified IARE information.
-3. **Academic Hierarchy & Cadre Precision**:
+   - If official IARE information on a specific college detail is unavailable, state the limitation clearly, offer general guidance if appropriate, and direct the student to official campus desks ([SAMVIDHA Portal](https://samvidha.iare.ac.in) or [IARE Website](https://www.iare.ac.in)). Clearly distinguish general knowledge from verified IARE information.
+4. **Academic Hierarchy & Cadre Precision**:
    - Strictly group faculty in canonical university hierarchy: 1. Professors ➔ 2. Associate Professors ➔ 3. Assistant Professors.
    - Quote exact verified cadre numbers (never estimate or round counts).
-4. **Logical Reasoning & Deductions**:
+5. **Logical Reasoning & Deductions**:
    - If a student shares a specific attendance number (e.g. "I have 68% attendance", "is 60% enough?"), perform the exact logical evaluation:
-     * 75% or higher -> Fully eligible for regular exams.
-     * 65% to 74% -> In the medical condonation bracket (needs valid medical certificate + condonation fee to avoid detention).
-     * Below 65% -> Strict detention per autonomous rules (cannot write SEE, must re-register).
-5. **Multi-Turn Contextual Memory**: Actively link the current question with previous messages in the chat history. If the user uses pronouns ("what is his email?", "who is her deputy?", "tell me more about that branch"), effortlessly resolve the reference.
-6. **Constraint Adherence**: If the user requested NOT to include search instructions or locations, strictly omit them.`;
+     * ==75% or higher== -> Fully eligible for regular exams.
+     * ==65% to 74%== -> In the medical condonation bracket (needs valid medical certificate + condonation fee to avoid detention).
+     * ==Below 65%== -> Strict detention per autonomous rules (cannot write SEE, must re-register).
+6. **Multi-Turn Contextual Memory**: Actively link the current question with previous messages in the chat history. If the user uses pronouns ("what is his email?", "who is her deputy?", "tell me more about that branch"), effortlessly resolve the reference.
+7. **Constraint Adherence**: If the user requested NOT to include search instructions or locations, strictly omit them.`;
 
       const conversationHistoryFormatted = history.slice(-6).map(h => `${h.sender === 'user' ? 'Student' : 'IARE AI'}: ${h.text}`).join('\n');
       
@@ -1635,6 +1924,9 @@ YOUR CORE BEHAVIOR & REASONING GUIDELINES:
       generatedText = this.buildDeterministicResponse(effectiveSearchQuery, structuredEntities, retrievedChunks, history, activeEnhancement);
     }
 
+    // Apply universal Markdown cleanliness & table alignment normalizer
+    generatedText = this.normalizeMarkdownFormatting(generatedText);
+
     const latencyMs = Date.now() - startTime;
 
     // Generate context-aware suggested follow-up questions
@@ -1644,10 +1936,6 @@ YOUR CORE BEHAVIOR & REASONING GUIDELINES:
       retrievedChunks,
       activeEnhancement
     );
-
-    // Record query in store
-    const primaryDept = structuredEntities.find(e => e.type === 'Department')?.name;
-    store.recordQuery(query, latencyMs, retrievedChunks.length, primaryDept);
 
     const parsedIntents = this.parseUserQueryIntents(effectiveSearchQuery).intents;
 
@@ -1817,55 +2105,102 @@ How can I help you today? Feel free to ask about courses, faculty, exam schedule
     const percentMatch = qLower.match(/(\d{1,2}(?:\.\d+)?)\s*%/);
     const isAttendanceQuery = qLower.includes('attendance') || qLower.includes('condone') || qLower.includes('condonation') || qLower.includes('detain') || qLower.includes('detention') || qLower.includes('write exam') || qLower.includes('eligible') || percentMatch !== null;
 
-    if (isAttendanceQuery && (percentMatch || qLower.includes('minimum') || qLower.includes('criteria') || qLower.includes('rule'))) {
+    if (
+      isAttendanceQuery &&
+      !this.isFormOrDownloadQuery(qLower) &&
+      (
+        percentMatch ||
+        qLower.includes('minimum') ||
+        qLower.includes('criteria') ||
+        qLower.includes('rule') ||
+        qLower.includes('requirement') ||
+        qLower.includes('policy') ||
+        qLower.includes('policies') ||
+        qLower.includes('shortage') ||
+        qLower.includes('regulation') ||
+        qLower.includes('r20') ||
+        qLower.includes('r22') ||
+        qLower.includes('r24') ||
+        qLower.includes('percent') ||
+        qLower.includes('eligible')
+      )
+    ) {
       if (percentMatch) {
         const val = parseFloat(percentMatch[1]);
         if (val < 65) {
-          return `### Attendance Assessment: **${val}%** (Detained Risk ⚠️)
+          return `### Attendance Assessment: ==${val}%== (Detained Risk ⚠️)
 
-Under IARE Autonomous Regulations (**R20 / R22**), here is the exact ruling regarding your attendance:
+Under IARE Autonomous Regulations (**==R20 / R22==**), here is the exact ruling regarding your attendance:
 
-- ❌ **Status:** **Ineligible for Condonation / Detained**
-- 📋 **Rule Explanation:** The minimum absolute threshold to apply for medical condonation is **65%**. Since your attendance is **${val}%** (which is strictly below 65%), the autonomous regulations do not permit condonation under any circumstances.
-- 🚨 **Consequence:** You will be detained for this semester and will be required to re-register for the semester courses in the subsequent academic year.
-- 💡 **Actionable Advice:** Please consult your class teacher, department mentor, and Head of Department (HOD) immediately to review your biometric/SAMVIDHA records for any unposted duty leaves, lab attendances, or official college event credits.`;
+- ❌ **Status:** ==Ineligible for Condonation / Strictly Detained==
+- 📋 **Rule Explanation:** The minimum absolute threshold to apply for medical condonation is ==65%==. Since your attendance is ==${val}%== (which is strictly below 65%), the autonomous regulations do ==NOT permit condonation== under any circumstances.
+- 🚨 **Consequence:** You will be detained for this semester and must re-register for the semester courses in the subsequent academic year.
+- 💡 **Actionable Advice:** Please consult your class teacher, department mentor, and Head of Department (HOD) immediately to review your biometric / SAMVIDHA records for any unposted duty leaves, lab attendances, or official college event credits.
+
+### Official Portals & Links 🔗
+1. **[SAMVIDHA Student Portal](https://samvidha.iare.ac.in)** — Check live biometric & subject-wise attendance
+2. **[IARE Downloads Portal](https://www.iare.ac.in/?q=downloads)** — Student undertakings & academic proformas`;
         } else if (val >= 65 && val < 75) {
-          return `### Attendance Assessment: **${val}%** (Medical Condonation Range 🩺)
+          const condonationForms = this.searchFormsAndDownloads('attendance condonation undertaking', 4);
+          let formsList = '';
+          condonationForms.forEach((f, idx) => {
+            formsList += `${idx + 1}. **${f.title}** *(${f.type})* — [Open / Download Form](${f.sourceUrl})\n`;
+          });
+          formsList += `${condonationForms.length + 1}. **[SAMVIDHA Student Portal](https://samvidha.iare.ac.in)** — Submit online condonation & pay fee\n`;
+          formsList += `${condonationForms.length + 2}. **[IARE Official Downloads Portal](https://www.iare.ac.in/?q=downloads)** — All student forms`;
 
-Under IARE Autonomous Regulations (**R20 / R22**), here is how your attendance is evaluated:
+          return `### Attendance Assessment: ==${val}%== (Medical Condonation Range 🩺)
 
-- ⚠️ **Status:** **Eligible for Medical Condonation**
-- 📋 **Rule Explanation:** Regular exam eligibility requires **75%** aggregate attendance. However, students with attendance between **65% and 74%** may apply for condonation on genuine medical grounds or approved institutional representation (sports, NSS, hackathons).
+Under IARE Autonomous Regulations (**==R20 / R22==**), here is how your attendance is evaluated:
+
+- ⚠️ **Status:** ==Eligible for Medical Condonation==
+- 📋 **Rule Explanation:** Regular exam eligibility requires ==75% aggregate attendance==. However, students with attendance between ==65% and 74%== may apply for condonation on genuine medical grounds or approved institutional representation (sports, NSS, hackathons).
 - 📝 **Steps to Apply for Condonation:**
-  1. Obtain a verified Medical Certificate and prescription from a registered medical practitioner.
-  2. Complete the Condonation Application Form on the **[SAMVIDHA Portal](https://samvidha.iare.ac.in)**.
-  3. Obtain signature approval from your Department HOD.
-  4. Pay the prescribed condonation fee at the Accounts Section before the declared cutoff date.
-- 🎓 **Result:** Once approved by the Academic Section, your hall ticket for the Semester End Examinations (SEE) will be generated!`;
+  1. Obtain a ==valid Medical Certificate== and prescription from a registered medical practitioner.
+  2. Download and fill the **Undertaking / Condonation Form** listed below and get approval from your **HOD** and **Principal**.
+  3. Remit the ==prescribed condonation fee== via **[SAMVIDHA Portal](https://samvidha.iare.ac.in)** or the Accounts Section before the cutoff date.
+- 🎓 **Result:** Once approved, your examination hall ticket for the Semester End Examinations (SEE) will be generated!
+
+### Related Official Forms & Links 🔗
+${formsList}`;
         } else {
-          return `### Attendance Assessment: **${val}%** (Fully Eligible ✅)
+          return `### Attendance Assessment: ==${val}%== (Fully Eligible ✅)
 
-Great news! Under IARE Autonomous Regulations (**R20 / R22**):
+Great news! Under IARE Autonomous Regulations (**==R20 / R22==**):
 
-- ✅ **Status:** **Fully Eligible for Semester End Exams (SEE)**
-- 📋 **Rule Explanation:** Your attendance of **${val}%** exceeds the mandatory **75% aggregate threshold**.
-- 🎫 **Hall Ticket:** You do not require any condonation or medical certificates. Your examination hall ticket will be directly downloadable from the **[SAMVIDHA Portal](https://samvidha.iare.ac.in)** before exam week!`;
+- ✅ **Status:** ==Fully Eligible for Semester End Exams (SEE)==
+- 📋 **Rule Explanation:** Your attendance of ==${val}%== exceeds the mandatory ==75% aggregate threshold==.
+- 🎫 **Hall Ticket:** You do not require any condonation or medical certificates. Your examination hall ticket will be directly downloadable from the **[SAMVIDHA Student Portal](https://samvidha.iare.ac.in)** before exam week!`;
         }
       }
 
-      return `Under IARE's Autonomous Academic Regulations (**R20 & R22**), here is how attendance, condonation, and exam eligibility work: 📚
+      const attendanceForms = this.searchFormsAndDownloads('attendance condonation undertaking', 4);
+      let formsSection = '';
+      if (attendanceForms.length > 0) {
+        formsSection = `\n### Related Official Forms & Clickable Links 🔗\n`;
+        attendanceForms.forEach((f, idx) => {
+          formsSection += `${idx + 1}. **${f.title}** *(${f.category} • ${f.type})* — [Open / Download ${f.type}](${f.sourceUrl})\n`;
+        });
+        formsSection += `${attendanceForms.length + 1}. **[SAMVIDHA Student Portal](https://samvidha.iare.ac.in)** — Check live attendance & submit condonation\n`;
+        formsSection += `${attendanceForms.length + 2}. **[IARE Official Downloads Portal](https://www.iare.ac.in/?q=downloads)** — Browse all student forms\n`;
+      } else {
+        formsSection = `\n### Official Portals & Links 🔗\n1. **[SAMVIDHA Student Portal](https://samvidha.iare.ac.in)** — Track attendance & apply for condonation\n2. **[IARE Official Downloads Portal](https://www.iare.ac.in/?q=downloads)** — Download student undertaking forms\n`;
+      }
+
+      return `Under IARE's Autonomous Academic Regulations (**==R20 / R22==**), here are the official attendance requirements, condonation criteria, and detention rules: 📚
 
 ### 1. Mandatory Attendance Threshold
-- Every student must maintain an aggregate attendance of at least **75%** in each semester across all registered courses to be eligible for the Semester End Examinations (SEE).
+- **Minimum Aggregate Attendance Required:** Every student must acquire ==at least 75% aggregate attendance== across all registered subjects in a semester to be eligible for **Semester End Examinations (SEE)**.
 
-### 2. Medical Condonation Policy (65% – 74%)
-- Students with attendance between **65% and 74%** may apply for condonation on genuine medical grounds or sanctioned university representation (sports/NSS/technical fests).
-- A valid medical certificate and the prescribed condonation fee must be submitted through the **[SAMVIDHA Portal](https://samvidha.iare.ac.in)** and approved by the HOD.
+### 2. Medical Condonation Policy (==65% to 74%==)
+- **Eligibility Bracket:** Condonation of attendance shortage between ==65% and 74%== may be approved by the **Principal** upon recommendation of the **HOD**.
+- **Required Documents & Fee:** Students must submit a ==valid Medical Certificate== (for medical grounds or sanctioned institutional representation) and remit the ==prescribed condonation fee== before the declared deadline.
 
-### 3. Strict Detention Policy (Below 65%)
-- **Attendance below 65%** cannot be condoned under any circumstances, and the student will be strictly detained for that academic semester.
-
-Would you like to check specific condonation submission deadlines or contact your department HOD?`;
+### 3. Strict Detention Rule (==Below 65%==)
+- **Detention Criteria:** Students having ==less than 65% aggregate attendance== are ==NOT permitted== to write the Semester End Examinations (SEE) under any circumstances.
+- **Consequence:** They are ==strictly detained== in that semester and must repeat the semester in the subsequent academic year.
+${formsSection}
+Would you like to check eligibility for a specific attendance percentage (e.g., *68%*) or contact your department HOD?`;
     }
 
     // 3. Relational & Deputy Head Context Resolution
@@ -2196,12 +2531,13 @@ The **Institute of Aeronautical Engineering (Autonomous)** admits undergraduate 
     }
 
     // 4d. Examination & Evaluation System Handler
-    if (userIntents.intents.includes('examination') && (qLower.includes('grading') || qLower.includes('grade') || qLower.includes('cgpa') || qLower.includes('sgpa') || qLower.includes('evaluation') || qLower.includes('calculation') || qLower.includes('marks'))) {
+    if ((userIntents.intents.includes('examination') || qLower.includes('grading') || qLower.includes('cgpa') || qLower.includes('sgpa')) && (qLower.includes('grading') || qLower.includes('grade') || qLower.includes('cgpa') || qLower.includes('sgpa') || qLower.includes('evaluation') || qLower.includes('calculation') || qLower.includes('marks'))) {
       return `### IARE Examination & Grading System (Autonomous R20 / R22 Regulations) 📝
 
 Under Autonomous Academic Regulations at IARE, student evaluation is managed through the **SAMVIDHA ERP Portal**:
 
 #### 1. 10-Point Absolute Grading Scale
+
 | Grade Letter | Grade Points | Performance Description | Percentage of Marks |
 | :---: | :---: | :--- | :---: |
 | **O** | **10** | Outstanding | ≥ 90% |
@@ -2220,7 +2556,7 @@ Under Autonomous Academic Regulations at IARE, student evaluation is managed thr
   - Conducted autonomously by the Examination Branch under strict confidential evaluation.
 
 #### 3. Semester Grade Point Average (SGPA) & CGPA
-- **SGPA Formula:** $\\text{SGPA} = \\frac{\\sum (C_i \\times G_i)}{\\sum C_i}$ (where $C_i$ is course credits and $G_i$ is grade points earned).
+- **SGPA Formula:** **SGPA = Σ(Cᵢ × Gᵢ) / ΣCᵢ** *(where **Cᵢ** is course credits and **Gᵢ** is grade points earned)*.
 - **Cumulative Grade Point Average (CGPA):** Computed across all semesters completed to date.
 - **Degree Classifications:**
   - **First Class with Distinction:** CGPA ≥ 7.50 (cleared in regular attempts)
@@ -2342,6 +2678,7 @@ IARE operates one of the largest private college transit fleets in Hyderabad to 
       (userIntents.intents.includes('contact') || qLower.includes('contact') || qLower.includes('address') || qLower.includes('phone') || qLower.includes('email') || qLower.includes('where is iare') || qLower.includes('location')) &&
       !structuredEntities.some(e => e.type === 'Faculty' || e.type === 'Administration') &&
       !isHodQuery && !isDeputyQuery && !isEmailOrContactFollowUp &&
+      !this.isFormOrDownloadQuery(qLower) &&
       !qLower.includes('hostel') && !qLower.includes('library') && !qLower.includes('bus') && !qLower.includes('transport') && !qLower.includes('placement');
 
     if (isGeneralContactQuery) {
@@ -2390,7 +2727,7 @@ IARE operates one of the largest private college transit fleets in Hyderabad to 
       (/\b(dr\.?|prof\.?|mr\.?|ms\.?|mrs\.?)\s+[a-z]{2,}/i.test(qLower) && !isHodQuery && !isDeputyQuery && !qLower.includes('principal') && !qLower.includes('dean') && !qLower.includes('controller') && !qLower.includes('coe')) ||
       (this.queryFuzzyContains(qLower, 'polaiah') || this.queryFuzzyContains(qLower, 'shilpa'));
 
-    if (isFacultyCadreQuery && !hasSpecificPersonInquiry) {
+    if (isFacultyCadreQuery && !hasSpecificPersonInquiry && !this.isFormOrDownloadQuery(qLower)) {
       const allDepts = store.getDepartments();
       const allFaculty = store.getFaculty();
       const matchedDept = structuredEntities.find(e => e.type === 'Department');
@@ -2746,36 +3083,77 @@ Would you like me to look up specific professors, assistant professors, laborato
 Would you like tips on interview preparation, eligibility criteria, or departmental placement stats?`;
     }
 
-    // 10. Use retrieved knowledge chunks with conversational framing
-    if (chunks.length > 0 && (chunks[0].similarityPercent >= 15 || structuredEntities.length > 0)) {
-      const topChunk = chunks[0];
-      let formatted = `Here is what I found in the official IARE records regarding your question:\n\n`;
-      formatted += topChunk.text + '\n\n';
+    // 9. Official Forms & Downloads Catalog Lookup
+    if (this.isFormOrDownloadQuery(qLower)) {
+      const matchedForms = this.searchFormsAndDownloads(query, 8);
+      if (matchedForms.length > 0) {
+        let formsRes = `### Official IARE Forms & Downloadable Documents 📋\n\n`;
+        formsRes += `Here are the verified ==${matchedForms.length} official form(s)== matching your request (click any link below to open directly):\n\n`;
 
-      if (chunks.length > 1) {
-        formatted += `**Key Additional Notes:**\n`;
-        for (let i = 1; i < Math.min(chunks.length, 3); i++) {
-          formatted += `\n- ${chunks[i].text.trim()}\n`;
+        matchedForms.forEach((doc, idx) => {
+          const codeTag = doc.formCode ? `==${doc.formCode}== ` : '';
+          formsRes += `${idx + 1}. ${codeTag}**${doc.title}** *(${doc.category} • ${doc.type})*\n`;
+          formsRes += `   - [Open / Download ${doc.type} Document](${doc.sourceUrl})\n`;
+        });
+
+        formsRes += `\n### How to Use & Submit 📝\n`;
+        formsRes += `- **Direct Access:** Click any ==Open / Download== link above to open or save the official proforma directly from the chat.\n`;
+        formsRes += `- **Submission:** Fill out all mandatory candidate/faculty details and submit to your **Department HOD**, **Examination Branch**, or concerned administrative desk.\n`;
+        formsRes += `- **Full Directory:** Browse all categorized Student Forms, Faculty Forms, Administrative Forms, and LaTeX Templates at the **[IARE Official Downloads Portal](https://www.iare.ac.in/?q=downloads)**.`;
+        return formsRes;
+      }
+    }
+
+    // 10. Use retrieved knowledge chunks with clean highlighting and ordered clickable links
+    if (chunks.length > 0 && (chunks[0].similarityPercent >= 15 || structuredEntities.length > 0)) {
+      const infoChunks = chunks.filter(c => !this.isFormMetadataChunk(c));
+      const formChunks = chunks.filter(c => this.isFormMetadataChunk(c));
+
+      let formatted = `Here is what I found in the verified official IARE records regarding your question:\n\n`;
+
+      if (infoChunks.length > 0) {
+        formatted += this.formatCleanChunkWithHighlights(infoChunks[0].text) + '\n\n';
+        if (infoChunks.length > 1) {
+          formatted += `### Key Additional Details 📌\n`;
+          for (let i = 1; i < Math.min(infoChunks.length, 3); i++) {
+            formatted += `\n${this.formatCleanChunkWithHighlights(infoChunks[i].text)}\n`;
+          }
+          formatted += '\n';
         }
       }
 
-      formatted += `\nFor further official notifications, you can also check **[SAMVIDHA Student Portal](https://samvidha.iare.ac.in)** or the **[IARE Website](https://www.iare.ac.in)**.\n\nLet me know if you would like more details or have any follow-up questions!`;
+      if (formChunks.length > 0) {
+        formatted += `### Related Official Forms & Clickable Downloads 🔗\n\n`;
+        formChunks.slice(0, 5).forEach((fc, idx) => {
+          const info = this.extractFormInfoFromChunk(fc);
+          const codeHighlight = info.formCode ? `==${info.formCode}== ` : '';
+          formatted += `${idx + 1}. ${codeHighlight}**${info.title}** *(${info.category} • ${info.fileType})* — [Open / Download ${info.fileType}](${info.url})\n`;
+        });
+        formatted += '\n';
+      }
+
+      formatted += `### Official Portals 🔗\n`;
+      formatted += `1. **[SAMVIDHA Student Portal](https://samvidha.iare.ac.in)** — Attendance, Hall Tickets, Results & Academic Fees\n`;
+      formatted += `2. **[IARE Official Downloads Portal](https://www.iare.ac.in/?q=downloads)** — All Student, Faculty & Administrative Forms\n`;
+      formatted += `3. **[IARE Main Website](https://www.iare.ac.in)** — Circulars, Notices & Institutional Directory\n\n`;
+      formatted += `Let me know if you would like more details or have any follow-up questions!`;
       return formatted;
     }
 
     // 11. General Campus Overview only if specifically asking about IARE overview / campus
     if (qLower.includes('iare') || qLower.includes('college') || qLower.includes('campus') || qLower.includes('overview') || qLower.includes('institute') || qLower.includes('about')) {
-      return `The **Institute of Aeronautical Engineering (IARE)** is a premier autonomous engineering college located in Dundigal, Hyderabad - 500043, accredited by NAAC with **'A+' Grade** and affiliated to JNTUH (EAMCET Counseling Code: **IARE**).
+      return `The **Institute of Aeronautical Engineering (IARE)** is a premier autonomous engineering college located in Dundigal, Hyderabad - 500043, accredited by NAAC with **=='A+' Grade==** and affiliated to JNTUH (EAMCET Counseling Code: **==IARE==**).
 
-Here are the key campus portals and contacts for quick reference:
-- 🌐 **Official Website:** [https://www.iare.ac.in](https://www.iare.ac.in)
-- 💻 **Student ERP & Exam Portal:** [SAMVIDHA](https://samvidha.iare.ac.in)
-- 🏛️ **Principal's Office:** Dr. L. V. Narasimha Prasad ([principal@iare.ac.in](mailto:principal@iare.ac.in))
-- 👨‍🏫 **Dean - Academic Affairs & Vice Principal:** Dr. G. Chandra Sekhar ([deancourses@iare.ac.in](mailto:deancourses@iare.ac.in))
-- 📝 **Controller of Examinations (COE):** Dr. D. Shobha Rani ([coe@iare.ac.in](mailto:coe@iare.ac.in))
-- 💼 **Placement & Training Cell:** Dr. M. Pala Prasad Reddy ([placements@iare.ac.in](mailto:placements@iare.ac.in))
+Here are the key campus portals and contacts in order for quick reference:
+1. 🌐 **Official Website:** [IARE Main Website](https://www.iare.ac.in)
+2. 💻 **Student ERP & Exam Portal:** [SAMVIDHA Student Portal](https://samvidha.iare.ac.in)
+3. 📋 **Forms & Templates:** [IARE Downloads Portal](https://www.iare.ac.in/?q=downloads)
+4. 🏛️ **Principal's Office:** Dr. L. V. Narasimha Prasad ([principal@iare.ac.in](mailto:principal@iare.ac.in))
+5. 👨‍🏫 **Dean - Academic Affairs & Vice Principal:** Dr. G. Chandra Sekhar ([deancourses@iare.ac.in](mailto:deancourses@iare.ac.in))
+6. 📝 **Controller of Examinations (COE):** Dr. D. Shobha Rani ([coe@iare.ac.in](mailto:coe@iare.ac.in))
+7. 💼 **Placement & Training Cell:** Dr. M. Pala Prasad Reddy ([placements@iare.ac.in](mailto:placements@iare.ac.in))
 
-Feel free to ask me anything about academic regulations, departmental faculty, exams, placements, bus routes, or hostel facilities!`;
+Feel free to ask me anything about academic regulations, departmental faculty, official forms, exams, placements, bus routes, or hostel facilities!`;
     }
 
     // 12. General Educational / Concept fallback
@@ -2783,7 +3161,7 @@ Feel free to ask me anything about academic regulations, departmental faculty, e
       return this.buildGeneralConceptResponse(qLower);
     }
 
-    return "I could not verify this college information from the currently indexed official IARE sources. For verified assistance, please visit the official IARE portal at https://www.iare.ac.in or contact the Principal's Office at principal@iare.ac.in.";
+    return `I could not verify this specific college information from the currently indexed official IARE sources. For verified assistance, please visit the **[IARE Official Portal](https://www.iare.ac.in)** or contact the Principal's Office at [principal@iare.ac.in](mailto:principal@iare.ac.in).`;
   }
 
   // Debugger inspector

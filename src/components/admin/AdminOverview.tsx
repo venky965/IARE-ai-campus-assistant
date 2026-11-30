@@ -79,7 +79,9 @@ export const AdminOverview: React.FC<AdminOverviewProps> = ({
     {
       label: 'Total Queries Handled',
       value: stats.totalQuestions.toLocaleString(),
-      subtext: '+18.4% this month',
+      subtext: analytics.hasPriorPeriodData
+        ? `${analytics.queriesTrendPercent >= 0 ? '+' : ''}${analytics.queriesTrendPercent}% vs prior period`
+        : `${analytics.totalQueries30d} in last 30 days`,
       icon: MessageSquare,
       color: 'text-indigo-600',
       bg: 'bg-indigo-50',
@@ -89,7 +91,7 @@ export const AdminOverview: React.FC<AdminOverviewProps> = ({
     {
       label: 'Grounding Accuracy',
       value: `${stats.resolutionRate}%`,
-      subtext: 'Zero hallucinations',
+      subtext: stats.totalQuestions > 0 ? 'Verified responses' : 'No data available',
       icon: CheckCircle2,
       color: 'text-teal-600',
       bg: 'bg-teal-50',
@@ -97,9 +99,9 @@ export const AdminOverview: React.FC<AdminOverviewProps> = ({
       actionTab: 'debugger' as const
     },
     {
-      label: 'Active Campus Users',
+      label: 'Active Campus Sessions',
       value: stats.activeUsers,
-      subtext: 'Students & Faculty',
+      subtext: stats.activeUsers > 0 ? 'Distinct chat sessions (30d)' : 'No active sessions',
       icon: Users,
       color: 'text-purple-600',
       bg: 'bg-purple-50',
@@ -200,10 +202,21 @@ export const AdminOverview: React.FC<AdminOverviewProps> = ({
               analytics.activityLogs.map((log) => (
                 <div key={log.id} className="py-3 flex items-center justify-between gap-4 text-xs">
                   <div className="flex items-center gap-3 overflow-hidden">
-                    <span className="w-2 h-2 rounded-full bg-blue-500 shrink-0"></span>
+                    <span
+                      className={`w-2 h-2 rounded-full shrink-0 ${
+                        log.success === false
+                          ? 'bg-red-500'
+                          : log.answered === false
+                          ? 'bg-amber-500'
+                          : 'bg-blue-500'
+                      }`}
+                    ></span>
                     <span className="font-medium text-slate-800 truncate">{log.query}</span>
                   </div>
                   <div className="flex items-center gap-2 shrink-0">
+                    {typeof log.latencyMs === 'number' && (
+                      <span className="text-[11px] font-mono text-slate-400">{log.latencyMs}ms</span>
+                    )}
                     <span className="px-2 py-0.5 rounded bg-slate-100 text-slate-600 font-medium">
                       {log.department}
                     </span>
@@ -213,7 +226,7 @@ export const AdminOverview: React.FC<AdminOverviewProps> = ({
               ))
             ) : (
               <div className="py-8 text-center text-slate-400 text-xs">
-                No recent activity recorded yet.
+                No data available
               </div>
             )}
           </div>

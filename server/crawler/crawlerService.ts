@@ -324,6 +324,7 @@ export class CrawlerService {
           department: item.category === 'Student Forms' ? 'Student Services / Examination Branch' : 
                       item.category === 'Faculty Forms' ? 'Faculty Affairs / Administration' :
                       item.category === 'Administrative Forms' ? 'Administrative Directorate' : 'Academic Curriculum & OBE',
+          chunksCount: chunks.length,
           status: docStatus,
           sourceUrl: item.actualUrl,
           fileSize: item.fileType === 'PDF' ? 'PDF Form' : `${item.fileType} Archive`,
